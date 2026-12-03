@@ -5,6 +5,7 @@ import { recordJobEvent } from "./diagnostics";
 import { initialMapPrompt, prContextPrompt, prContextVerifyPrompt, projectAuditPrompt, projectAuditVerifyPrompt } from "./prompts";
 import { recentTokens } from "./store";
 import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
+import { dailyTokenLimits } from "./token-limits";
 
 export const CONTEXT_PIPELINE_VERSION = "context-v3.9";
 export function pipelineConfigurationFingerprint(): string {
@@ -140,7 +141,7 @@ export function pipelineDailyLiability(projectId: number | null, now = Math.floo
 export function admitPipelineDailyCall(jobId: number, requestTokens: number, ignoreProject = false): void {
   const row = getDb().prepare("SELECT pr.project_id AS project FROM review_jobs j JOIN pull_requests pr ON pr.id=j.pull_request_id WHERE j.id=?").get(jobId);
   if (!row) throw new Error("Pipeline job no longer exists");
-  const total = Number(process.env.TOKENS_PER_DAY ?? 5000000), project = Number(process.env.TOKENS_PER_PROJECT_DAY ?? 1000000);
+  const { dailyTokens: total, projectDailyTokens: project } = dailyTokenLimits();
   if (total > 0 && requestTokens > total || !ignoreProject && project > 0 && requestTokens > project) throw new ExecutionBudgetError("daily_capacity");
   if (!pipelineBudgetFits(Number(row.project), requestTokens, ignoreProject, Math.floor(Date.now() / 1000))) {
     patchPipelineJob(jobId, { budgetRequest: { tokens: requestTokens, ignoreProject } });
@@ -168,7 +169,7 @@ export function resumeBudgetWait(jobId: number, projectId: number): boolean {
 }
 
 function pipelineBudgetFits(projectId: number, tokens: number, ignoreProject: boolean, at: number): boolean {
-  const total = Number(process.env.TOKENS_PER_DAY ?? 5000000), project = Number(process.env.TOKENS_PER_PROJECT_DAY ?? 1000000);
+  const { dailyTokens: total, projectDailyTokens: project } = dailyTokenLimits();
   return !(total > 0 && recentTokens(null, at) + pipelineDailyLiability(null, at) + tokens > total ||
     !ignoreProject && project > 0 && recentTokens(projectId, at) + pipelineDailyLiability(projectId, at) + tokens > project);
 }

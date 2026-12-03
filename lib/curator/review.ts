@@ -3,6 +3,7 @@ import { projectFindingsIssueNumber } from "@/lib/curator/project-findings-issue
 export { publicText } from "@/lib/github/public-text";
 import { withPrLock } from "@/lib/curator/pr-lock";
 import { enqueueReviewNotification } from "./notification-outbox";
+import { dailyTokenLimits } from "./token-limits";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken } from "@/lib/github/auth";
 import { concludeCheckRun, createCheckRun } from "@/lib/github/checks";
@@ -606,8 +607,7 @@ export function queueSettings() {
     deadlineMs: num("REVIEW_DEADLINE_MS", 30 * 60_000),
     dailyLimit: num("REVIEW_DAILY_LIMIT", 50),
     /** Tokens of model requests in 24 hours, per project and for all; 0 — no limit. */
-    projectDailyTokens: num("TOKENS_PER_PROJECT_DAY", 1_000_000),
-    dailyTokens: num("TOKENS_PER_DAY", 5_000_000),
+    ...dailyTokenLimits(),
     retryWindowMs: num("REVIEW_RETRY_WINDOW_MS", 24 * 60 * 60_000),
     concurrency: Math.max(1, num("REVIEW_CONCURRENCY", 1)),
   };

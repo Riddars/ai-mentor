@@ -2207,27 +2207,29 @@ export interface UnreviewedPr {
   status: JobStatus;
   note: string | null;
   nextRunAt: string;
+  nextStep: "review" | "publish" | "check";
 }
 
-/**
- * PRs of a project whose latest commit job has no review yet although its check was
- * already concluded ("not reviewed": deadline or daily limit), or which failed for good.
- */
-export function listUnreviewedPrs(projectId: number): UnreviewedPr[] {
+/** Latest pending or unsuccessful commit jobs. The overview keeps its existing incident-only count. */
+export function listUnreviewedPrs(projectId: number, includePending = false): UnreviewedPr[] {
   return getDb()
     .prepare(
-      `SELECT pr.id AS prId, pr.number, j.status, j.note, j.run_after AS nextRunAt
+      `SELECT pr.id AS prId, pr.number, j.status, j.note, j.run_after AS nextRunAt,
+         CASE WHEN j.note = 'check-retry' OR EXISTS (SELECT 1 FROM analyses published
+                     WHERE published.id = j.published_analysis_id AND published.comment IS NOT NULL) THEN 'check'
+              WHEN j.publication_key IS NOT NULL THEN 'publish'
+              ELSE 'review' END AS nextStep
        FROM review_jobs j JOIN pull_requests pr ON pr.id = j.pull_request_id
        WHERE pr.project_id = @projectId AND j.kind = 'commit'
          AND COALESCE(pr.state, 'open') != 'closed' AND j.head_sha = pr.head_sha
          AND j.id = (SELECT MAX(id) FROM review_jobs
-                     WHERE pull_request_id = pr.id AND kind = 'commit' AND status != 'superseded')
-         AND ((j.status IN ${ACTIVE_JOB} AND (j.check_concluded = 1 OR j.note = 'budget-wait')) OR j.status = 'failed'
+                     WHERE pull_request_id = pr.id AND head_sha = pr.head_sha AND kind = 'commit' AND status != 'superseded')
+         AND ((j.status IN ${ACTIVE_JOB} AND (@includePending = 1 OR j.check_concluded = 1 OR j.note = 'budget-wait')) OR j.status = 'failed'
            OR (j.status = 'done' AND EXISTS (SELECT 1 FROM analyses a
                WHERE a.id = j.published_analysis_id AND a.outcome = 'parse_error')))
        ORDER BY pr.number`,
     )
-    .all({ projectId }) as unknown as UnreviewedPr[];
+    .all({ projectId, includePending: Number(includePending) }) as unknown as UnreviewedPr[];
 }
 
 /** Number of PRs per project listed by listUnreviewedPrs, for the overview. */

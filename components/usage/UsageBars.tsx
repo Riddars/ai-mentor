@@ -58,7 +58,7 @@ export function UsageBars({ days, period }: { days: DayUsage[]; period: number }
       <KindLegend />
       <div>
         <div className="mb-1 text-[0.7rem] text-muted-foreground tabular-nums">
-          {max > 0 ? `${formatTokens(max)} за день` : "Нет запусков за период"}
+          {max > 0 ? `Пик расхода: ${formatTokens(max)} за день` : "Нет запусков за период"}
         </div>
         <svg
           viewBox={`0 0 ${period * 10} 100`}

@@ -14,6 +14,8 @@
     "test:notifications": "tsx scripts/notifications-selftest.mts",
     "test:reply-backfill": "tsx scripts/reply-backfill-selftest.mts",
     "test:budget-queue": "tsx scripts/budget-queue-selftest.mts",
+    "test:pr-review-status": "tsx scripts/pr-review-status-selftest.mts",
+    "test:token-limits": "tsx scripts/token-limits-selftest.mts",
     "test:context-recovery": "tsx scripts/pr-recovery-selftest.mts && tsx scripts/context-queue-selftest.mts",
     "test:review-migration": "tsx scripts/review-migration-selftest.mts",
     "test:inactivity": "tsx scripts/inactivity-selftest.mts",

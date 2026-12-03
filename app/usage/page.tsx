@@ -10,7 +10,7 @@ import {
   type KindUsage,
   type ProjectUsage,
 } from "@/lib/curator/store";
-import { queueSettings } from "@/lib/curator/review";
+import { dailyTokenLimits } from "@/lib/curator/token-limits";
 import { formatTokens, workKindLabel } from "@/lib/format";
 import { AppHeader, PageShell } from "@/components/AppHeader";
 import { Card, CardBody, CardHeader, CardTitle } from "@/components/ui/Card";
@@ -35,6 +35,8 @@ function href(period: number, projectId?: number): string {
 }
 
 const dim = (n: number) => (n === 0 ? "text-muted-foreground" : undefined);
+const exactTokens = new Intl.NumberFormat("ru-RU");
+const formatLimit = (budget: number) => budget === 0 ? "без лимита" : exactTokens.format(budget);
 
 export default async function UsagePage({
   searchParams,
@@ -48,7 +50,7 @@ export default async function UsagePage({
   const params = await searchParams;
   const period = PERIODS.find((p) => String(p) === first(params.period)) ?? 30;
 
-  const settings = queueSettings();
+  const settings = dailyTokenLimits();
   const projects = usageByProject(period, scopeId);
   // Only a project in the viewer's scope can be picked.
   const project = projects.find((p) => String(p.id) === first(params.project));
@@ -102,19 +104,25 @@ export default async function UsagePage({
         <div className="flex flex-col gap-5">
           <div className="grid grid-cols-2 gap-5 lg:grid-cols-4">
             <Tile label={`Токены за ${period} дней`} value={formatTokens(tokens)} />
-            <Tile label="Запуски модели" value={String(runs)} />
+            <Tile label="Разборы и проверки" value={String(runs)} />
             <Tile label="Сбои" value={String(failures)} warn={failures > 0} />
             {day && (
               <Tile
                 label={
-                  project ? "Токены за сутки, бюджет проекта" : "Токены за сутки, бюджет сервиса"
+                  project ? "Токены проекта за последние 24 ч" : "Токены сервиса за последние 24 ч"
                 }
                 value={formatTokens(day.tokens)}
-                note={day.budget > 0 ? `из ${formatTokens(day.budget)} токенов` : undefined}
+                note={day.budget > 0 ? `Лимит: ${formatLimit(day.budget)} токенов` : "Без лимита"}
                 warn={day.budget > 0 && day.tokens >= day.budget}
               />
             )}
           </div>
+
+          {day && day.budget > 0 && (
+            <p className="text-xs text-muted-foreground">
+              Здесь показан учтённый расход. Запросы в работе могут временно занимать часть оставшегося бюджета.
+            </p>
+          )}
 
           <Card className="shadow-card">
             <CardHeader>
@@ -160,7 +168,7 @@ function KindTable({ kinds, total }: { kinds: KindUsage[]; total: number }) {
               <th className="px-3 py-2.5 text-right font-medium">Сбои</th>
               <th className="px-3 py-2.5 text-right font-medium">Токены</th>
               <th className="px-3 py-2.5 text-right font-medium">Доля</th>
-              <th className="px-5 py-2.5 text-right font-medium">В среднем за запуск</th>
+              <th className="px-5 py-2.5 text-right font-medium">В среднем за задачу</th>
             </tr>
           </thead>
           <tbody>
@@ -213,7 +221,7 @@ function ProjectTable({ projects, period, budget }: { projects: ProjectUsage[]; 
                 </th>
               ))}
               <th className="px-3 py-2.5 text-right font-medium">Всего</th>
-              <th className="px-5 py-2.5 text-right font-medium">За сутки</th>
+              <th className="px-5 py-2.5 text-right font-medium">За последние 24 ч / лимит</th>
             </tr>
           </thead>
           <tbody>
@@ -249,7 +257,7 @@ function ProjectTable({ projects, period, budget }: { projects: ProjectUsage[]; 
                   )}
                 >
                   {formatTokens(p.dayTokens)}
-                  {budget > 0 && ` / ${formatTokens(budget)}`}
+                  {` / ${formatLimit(budget)}`}
                 </td>
               </tr>
             ))}

@@ -23,7 +23,6 @@ import {
 import {
   areaLabel,
   findingStatusLabel,
-  fullDate,
   isOpenStatus,
   outcomeLabel,
   prLabel,
@@ -31,6 +30,7 @@ import {
   severityRank,
   triggerLabel,
 } from "@/lib/format";
+import { prReviewStatus } from "@/lib/curator/pr-review-status";
 import { AppHeader, PageShell } from "@/components/AppHeader";
 import { Breadcrumbs } from "@/components/Breadcrumbs";
 import { Badge, SeverityBadge } from "@/components/ui/Badge";
@@ -64,7 +64,7 @@ export default async function ProjectPage({
   const participants = getProjectParticipants(projectId);
   const findings = listProjectFindings(projectId);
   const analyses = listProjectAnalyses(projectId);
-  const unreviewed = listUnreviewedPrs(projectId);
+  const unreviewed = listUnreviewedPrs(projectId, true);
   const lastActivity = getProjectLastActivity(projectId);
   const notes = getProjectNotes(projectId);
   const overviewRequests = pendingOverviewRequests(projectId);
@@ -135,15 +135,23 @@ export default async function ProjectPage({
               </CardHeader>
               <CardBody className="pt-0">
                 <ul className="flex flex-col divide-y divide-border text-sm">
-                  {unreviewed.map((u) => (
-                    <li key={u.prId} className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
-                      <span>
-                        <span className="font-medium">PR #{u.number}</span>
-                        <span className="text-muted-foreground"> · {unreviewedReason(u.status, u.note, u.nextRunAt)}</span>
-                      </span>
-                      <RestartReviewButton prId={u.prId} disabled={u.status === "running" || (u.status === "queued" && u.note === "budget-wait")} />
-                    </li>
-                  ))}
+                  {unreviewed.map((u) => {
+                    const status = prReviewStatus(u, project.status === "paused");
+                    return (
+                      <li key={u.prId} className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                        <span>
+                          <span className="font-medium">PR #{u.number}</span>
+                          <span className="text-muted-foreground"> · {status.label}</span>
+                          {status.nextAttempt && (
+                            <span className="block text-xs text-muted-foreground">
+                              Плановая попытка: <time dateTime={status.nextAttempt.iso}>{status.nextAttempt.text}</time>
+                            </span>
+                          )}
+                        </span>
+                        <RestartReviewButton prId={u.prId} disabled={u.status === "running" || (u.status === "queued" && u.note === "budget-wait")} />
+                      </li>
+                    );
+                  })}
                 </ul>
               </CardBody>
             </Card>
@@ -261,16 +269,7 @@ function overviewState(status: JobStatus | null, last: AnalysisRow | null): stri
   return done;
 }
 
-function unreviewedReason(status: string, note: string | null, nextRunAt: string): string {
-  if (status === "queued" && note === "budget-wait") return `ожидает бюджета, следующая проверка: ${fullDate(nextRunAt)}`;
-  if (note === "pipeline-blocked") return "ожидает изменения настройки сервиса";
-  if (note === "limited") return "разбор с ограничениями";
-  if (status === "failed") return "разбор не удался";
-  if (status === "done") return "ответ модели не удалось разобрать";
-  if (note === "limit") return "исчерпан дневной лимит, разбор в очереди";
-  if (note === "budget") return "исчерпан дневной бюджет токенов, разбор в очереди";
-  return "не успел вовремя, разбор в очереди";
-}
+
 
 /** Reopened first (the model re-flagged it), then by severity, then most recent. */
 function compareOpen(a: FindingRow, b: FindingRow): number {
