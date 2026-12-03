@@ -295,7 +295,7 @@ export function listProjectSummaries(supervisorId?: string): ProjectSummary[] {
       .prepare(
         `SELECT a.created_at AS at, a.outcome AS outcome, a.trigger AS trigger
          FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
-         WHERE pr.project_id = @id
+         WHERE pr.project_id = @id AND ${REVIEW_ATTEMPT}
          ORDER BY a.created_at DESC, a.id DESC LIMIT 1`,
       )
       .get({ id: p.id }) as { at: string; outcome: AnalysisOutcome; trigger: string } | undefined;
@@ -464,7 +464,7 @@ export function listProjectAnalyses(projectId: number): AnalysisRow[] {
               a.summary, a.created_at AS createdAt
        FROM analyses a
        JOIN pull_requests pr ON pr.id = a.pull_request_id
-       WHERE pr.project_id = @projectId
+       WHERE pr.project_id = @projectId AND ${REVIEW_ATTEMPT}
        ORDER BY a.created_at DESC, a.id DESC`,
     )
     .all({ projectId }) as unknown as AnalysisRow[];
@@ -821,9 +821,9 @@ export function hasSuccessfulCommitAnalysis(prId: number, headSha: string): bool
 export function latestCommitAnalysisOutcome(prId: number, headSha: string): AnalysisOutcome | null {
   const row = getDb()
     .prepare(
-      `SELECT outcome FROM analyses
-       WHERE pull_request_id = @prId AND head_sha = @headSha AND trigger = 'commit'
-       ORDER BY id DESC LIMIT 1`,
+      `SELECT a.outcome FROM analyses a
+       WHERE a.pull_request_id = @prId AND a.head_sha = @headSha AND a.trigger = 'commit' AND ${REVIEW_ATTEMPT}
+       ORDER BY a.id DESC LIMIT 1`,
     )
     .get({ prId, headSha }) as { outcome: AnalysisOutcome } | undefined;
   return row?.outcome ?? null;
@@ -831,9 +831,9 @@ export function latestCommitAnalysisOutcome(prId: number, headSha: string): Anal
 
 export function latestCommitAnalysis(prId: number, headSha: string): { id: number; outcome: AnalysisOutcome } | null {
   const row = getDb().prepare(
-    `SELECT id, outcome FROM analyses
-     WHERE pull_request_id = @prId AND head_sha = @headSha AND trigger = 'commit'
-     ORDER BY id DESC LIMIT 1`,
+    `SELECT a.id, a.outcome FROM analyses a
+     WHERE a.pull_request_id = @prId AND a.head_sha = @headSha AND a.trigger = 'commit' AND ${REVIEW_ATTEMPT}
+     ORDER BY a.id DESC LIMIT 1`,
   ).get({ prId, headSha }) as { id: number; outcome: AnalysisOutcome } | undefined;
   return row ?? null;
 }
@@ -907,7 +907,7 @@ export function recordAnalysis(params: {
   prId: number;
   headSha: string;
   trigger: "commit" | "comment" | "overview" | "project_audit";
-  outcome: AnalysisOutcome;
+  outcome: AnalysisOutcome | "budget_wait";
   summary?: string | null;
   provider?: string | null;
   model?: string | null;
@@ -957,17 +957,23 @@ export function recordAnalysis(params: {
  * Tokens spent in the last 24 hours, by one project or by all (null). Every outcome
  * counts: the money is spent anyway.
  */
-export function recentTokens(projectId: number | null): number {
+export function recentTokens(projectId: number | null, now = Math.floor(Date.now() / 1000)): number {
   const row = getDb()
     .prepare(
       `SELECT COALESCE(SUM(COALESCE(a.tokens_in, 0) + COALESCE(a.tokens_out, 0)), 0) AS tokens
        FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
-       WHERE a.created_at > datetime('now', '-1 day')
+       WHERE a.created_at > datetime(@now - 86400, 'unixepoch')
          AND (@projectId IS NULL OR pr.project_id = @projectId)`,
     )
-    .get({ projectId }) as { tokens: number };
+    .get({ projectId, now }) as { tokens: number };
   return row.tokens;
 }
+
+// Budget waits are not failed analyses, including old rows from before the queue fix.
+// Keep their paid token deltas in budgets and in usage sums.
+const REVIEW_ATTEMPT = `(a.outcome != 'budget_wait' AND NOT (a.outcome = 'error' AND a.trigger = 'commit' AND
+  (COALESCE(a.summary, '') = 'daily_tokens' OR
+   CASE WHEN json_valid(a.diagnostics_json) THEN COALESCE(json_extract(a.diagnostics_json, '$.reason') = 'daily_tokens', 0) ELSE 0 END)))`;
 
 // --- Usage ---
 
@@ -1005,7 +1011,7 @@ export function usageByDay(days: number, supervisorId?: string, projectId?: numb
   const f = usageFilter(days, supervisorId, projectId);
   return getDb()
     .prepare(
-      `SELECT date(a.created_at, 'localtime') AS day, COUNT(*) AS runs, ${TOKENS_BY_KIND}
+      `SELECT date(a.created_at, 'localtime') AS day, SUM(CASE WHEN ${REVIEW_ATTEMPT} THEN 1 ELSE 0 END) AS runs, ${TOKENS_BY_KIND}
        FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
        WHERE ${f.where}
        GROUP BY day ORDER BY day`,
@@ -1026,8 +1032,8 @@ export function usageByKind(days: number, supervisorId?: string, projectId?: num
   const f = usageFilter(days, supervisorId, projectId);
   const rows = getDb()
     .prepare(
-      `SELECT a.trigger AS kind, COUNT(*) AS runs,
-              SUM(CASE WHEN a.outcome IN ('error', 'parse_error') THEN 1 ELSE 0 END) AS failures,
+      `SELECT a.trigger AS kind, SUM(CASE WHEN ${REVIEW_ATTEMPT} THEN 1 ELSE 0 END) AS runs,
+              SUM(CASE WHEN ${REVIEW_ATTEMPT} AND a.outcome IN ('error', 'parse_error') THEN 1 ELSE 0 END) AS failures,
               COALESCE(SUM(${TOKENS}), 0) AS tokens
        FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
        WHERE ${f.where}
@@ -1068,7 +1074,7 @@ export function usageByProject(days: number, supervisorId?: string): ProjectUsag
        LEFT JOIN (
          SELECT pr.project_id,
                 SUM(CASE WHEN a.outcome = 'ok' THEN 1 ELSE 0 END) AS reviews,
-                SUM(CASE WHEN a.outcome IN ('error', 'parse_error') THEN 1 ELSE 0 END) AS failures,
+                SUM(CASE WHEN ${REVIEW_ATTEMPT} AND a.outcome IN ('error', 'parse_error') THEN 1 ELSE 0 END) AS failures,
                 ${TOKENS_BY_KIND},
                 SUM(${TOKENS}) AS tokens,
                 SUM(CASE WHEN a.created_at > datetime('now', '-1 day') THEN ${TOKENS} ELSE 0 END) AS dayTokens
@@ -2057,7 +2063,7 @@ export function listOverdueJobs(): ReviewJob[] {
         `${JOB_SELECT}
          WHERE j.kind = 'commit' AND j.status IN ${ACTIVE_JOB} AND j.check_concluded = 0
            AND j.check_run_id IS NOT NULL AND j.deadline_at <= datetime('now')
-           AND j.published_analysis_id IS NULL AND COALESCE(j.note, '') != 'check-retry'`,
+           AND j.published_analysis_id IS NULL AND COALESCE(j.note, '') NOT IN ('check-retry', 'budget-wait')`,
       )
       .all() as unknown as RawJob[]
   ).map(toJob);
@@ -2152,7 +2158,7 @@ export function queueProblems(): string[] {
     .prepare(
       `SELECT
          SUM(status = 'queued' AND last_error IS NOT NULL
-             AND COALESCE(note, '') NOT IN ('limit', 'budget')) AS retrying,
+             AND COALESCE(note, '') NOT IN ('limit', 'budget', 'budget-wait')) AS retrying,
          SUM(status = 'failed' AND updated_at > datetime('now', '-1 hour')) AS failed,
          SUM(note = 'deadline' AND updated_at > datetime('now', '-1 hour')) AS overdue
        FROM review_jobs`,
@@ -2175,7 +2181,7 @@ export function recentAnalysesOfProject(projectId: number): {
       `SELECT COUNT(*) AS count, datetime(MIN(a.created_at), '+1 day') AS freeAt
        FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
        WHERE pr.project_id = @projectId AND a.created_at > datetime('now', '-1 day')
-         AND a.outcome != 'error'`,
+         AND a.outcome NOT IN ('error', 'budget_wait')`,
     )
     .get({ projectId }) as { count: number; freeAt: string | null };
 }
@@ -2192,6 +2198,7 @@ export interface UnreviewedPr {
   number: number;
   status: JobStatus;
   note: string | null;
+  nextRunAt: string;
 }
 
 /**
@@ -2201,13 +2208,13 @@ export interface UnreviewedPr {
 export function listUnreviewedPrs(projectId: number): UnreviewedPr[] {
   return getDb()
     .prepare(
-      `SELECT pr.id AS prId, pr.number, j.status, j.note
+      `SELECT pr.id AS prId, pr.number, j.status, j.note, j.run_after AS nextRunAt
        FROM review_jobs j JOIN pull_requests pr ON pr.id = j.pull_request_id
        WHERE pr.project_id = @projectId AND j.kind = 'commit'
          AND COALESCE(pr.state, 'open') != 'closed' AND j.head_sha = pr.head_sha
          AND j.id = (SELECT MAX(id) FROM review_jobs
                      WHERE pull_request_id = pr.id AND kind = 'commit' AND status != 'superseded')
-         AND ((j.status IN ${ACTIVE_JOB} AND j.check_concluded = 1) OR j.status = 'failed'
+         AND ((j.status IN ${ACTIVE_JOB} AND (j.check_concluded = 1 OR j.note = 'budget-wait')) OR j.status = 'failed'
            OR (j.status = 'done' AND EXISTS (SELECT 1 FROM analyses a
                WHERE a.id = j.published_analysis_id AND a.outcome = 'parse_error')))
        ORDER BY pr.number`,

@@ -22,6 +22,30 @@ export interface ReviewRepository {
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const MAX_BYTES = 128 * 1024 * 1024;
 const MAX_REPOSITORY_BYTES = 512 * 1024 * 1024;
+const MAX_PATCH_ARGUMENT_CHARS = 10000;
+type SnapshotStage = "merge-base" | "raw-changes" | "text-patch" | "notebook" | "prepare" | "fetch";
+
+async function snapshotStep<T>(snapshotStage: SnapshotStage, run: () => T | Promise<T>): Promise<T> {
+  try { return await run(); } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    const snapshotDetail = error instanceof ExecutionBudgetError ? error.reason
+      : /output exceeds/.test(message) ? "output-limit"
+      : /disk loading limit/.test(message) ? "disk-limit"
+      : /coverage mismatch|patch block/.test(message) ? "coverage-mismatch"
+      : /merge base/.test(message) ? "missing-merge-base"
+      : /disk symlink/.test(message) ? "unexpected-disk-link"
+      : /invalid raw|rename target/.test(message) ? "invalid-raw-changes"
+      : error instanceof TypeError && /utf-8|encoded data/i.test(message) ? "invalid-encoding"
+      : "command-failed";
+    // Keep cancellation/deadline semantics; persist only these controlled stage/detail values.
+    if (error instanceof ExecutionBudgetError) throw Object.assign(error, { snapshotStage, snapshotDetail });
+    // Transport exit may be a temporary connection failure; worker retries it within its normal retry window.
+    if (snapshotStage === "fetch" && /^git_failed: fetch /.test(message)) {
+      throw Object.assign(new Error("snapshot_fetch_failed"), { reason: "snapshot_fetch_failed", snapshotStage, snapshotDetail });
+    }
+    throw Object.assign(new Error("incomplete_snapshot: " + snapshotStage + "/" + snapshotDetail), { snapshotStage, snapshotDetail });
+  }
+}
 async function checkGitDisk(directory: string, maximum: number) {
   let total = 0;
   const pending = [directory];
@@ -128,10 +152,25 @@ function notebookChange(change: DiffChange) {
   return /\.ipynb$/i.test(change.oldPath) || /\.ipynb$/i.test(change.newPath);
 }
 
+function makeDiffSource(change: DiffChange, revision: string, original?: Buffer, notebookView?: string): DiffSource {
+  const omittedReason = changedFileExclusion(change.oldPath, change.newPath) ?? undefined;
+  const notebook = notebookChange(change);
+  const patch = omittedReason ? JSON.stringify({ change, omittedReason })
+    : notebook ? notebookView ?? JSON.stringify({ change, cells: "unavailable" })
+    : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original);
+  const bytes = Buffer.from(patch);
+  const viewHash = hashText(bytes);
+  const id = hashText(JSON.stringify([revision, change, viewHash]));
+  // For metadata-only views, the two immutable Git object IDs identify the original.
+  return { id, path: change.newPath, revision, kind: "diff", bytes: bytes.length,
+    originalHash: hashText(original ?? JSON.stringify(change)), viewHash,
+    transformation: omittedReason ? "excluded-diff-metadata-v2" : notebook ? "notebook-code-markdown-v1" : "git-unified-diff-v1",
+    change, omittedReason, ...diffLines(patch), read: async (from: number, to: number) => bytes.subarray(from, to) };
+}
+
 export function diffSources(rawPatch: Buffer, changes: DiffChange[], revision: string, notebooks = new Map<DiffChange, string>()): DiffSource[] {
   // Latin-1 preserves byte offsets while locating Git's ASCII patch headers.
   const text = rawPatch.toString("latin1");
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const starts = [...text.matchAll(/^diff --git /gm)].map(match => match.index);
   if ((starts.length && starts[0] !== 0) || starts.length < changes.length) throw new Error("incomplete_snapshot: raw/patch file coverage mismatch");
   let block = 0;
@@ -145,20 +184,40 @@ export function diffSources(rawPatch: Buffer, changes: DiffChange[], revision: s
     if (change.status === "T" && /^deleted file mode /m.test(first) && /^new file mode /m.test(second) && first.split("\n")[0] === second.split("\n")[0]) count = 2;
     const original = rawPatch.subarray(start, starts[block + count] ?? rawPatch.length);
     block += count;
-    // Check both names: renaming data to a source extension must not expose its old content.
-    const omittedReason = changedFileExclusion(change.oldPath, change.newPath) ?? undefined;
-    const notebook = notebookChange(change);
-    const patch = omittedReason ? JSON.stringify({ change, omittedReason })
-      : notebook ? notebooks.get(change) ?? JSON.stringify({ change, cells: "unavailable" }) : decoder.decode(original);
-    const bytes = Buffer.from(patch);
-    const viewHash = hashText(bytes);
-    const id = hashText(JSON.stringify([revision, change, viewHash]));
-    return { id, path: change.newPath, revision, kind: "diff", bytes: bytes.length, originalHash: hashText(original), viewHash,
-      transformation: omittedReason ? "excluded-diff-metadata-v2" : notebook ? "notebook-code-markdown-v1" : "git-unified-diff-v1", change, omittedReason, ...diffLines(patch), read: async (from: number, to: number) => bytes.subarray(from, to) };
+    return makeDiffSource(change, revision, original, notebooks.get(change));
   });
   if (block !== starts.length) throw new Error("incomplete_snapshot: unassigned patch blocks");
   return result;
 }
+/** A literal pathspec also matches its descendants after a file-to-directory change.
+ * A glob with exactly one singleton character class matches only the named file. */
+function exactPatchPath(path: string): string {
+  // Every path admitted by snapshotExclusion has an ASCII allowlisted name or extension.
+  let index = path.length - 1;
+  while (index >= 0 && !/[A-Za-z0-9]/.test(path[index])) index--;
+  if (index < 0) throw new Error("incomplete_snapshot: raw/patch file coverage mismatch");
+  const escape = (part: string) => part.replace(/[\\*?[\]]/g, "\\$&");
+  return ":(top,glob)" + escape(path.slice(0, index)) + "[" + path[index] + "]" + escape(path.slice(index + 1));
+}
+
+function* patchBatches(changes: DiffChange[]) {
+  let batch: DiffChange[] = [], paths = new Set<string>(), chars = 0;
+  for (const change of changes) {
+    const pair = [...new Set([change.oldPath, change.newPath].map(exactPatchPath))];
+    const count = (path: string) => (path.length + 3) * 2; // conservative Windows argv quoting bound
+    const added = pair.reduce((n, path) => n + (paths.has(path) ? 0 : count(path)), 0);
+    if (batch.length && chars + added > MAX_PATCH_ARGUMENT_CHARS) {
+      yield { batch, paths: [...paths] };
+      batch = []; paths = new Set(); chars = 0;
+    }
+    batch.push(change);
+    for (const path of pair) if (!paths.has(path)) { paths.add(path); chars += count(path); }
+  }
+  if (batch.length) yield { batch, paths: [...paths] };
+}
+
+const changeKey = (change: DiffChange) => JSON.stringify(change);
+
 export async function splitDiffUnit(unit: SourceUnit) {
   const source = unit.source as DiffSource;
   const hunks = source.hunks.filter(position => position > unit.from && position < unit.to);
@@ -185,29 +244,58 @@ export async function openReviewRepository(directory: string, base: string, head
       signal: budget ? AbortSignal.timeout(Math.max(1, budget.remainingMs)) : undefined });
   };
   if (!SHA.test(base) || !SHA.test(head)) throw new Error("Invalid revision");
-  const mergeBase = pinnedMergeBase ?? (await git(["merge-base", base, head])).toString("utf8").trim();
-  if (!SHA.test(mergeBase)) throw new Error("incomplete_snapshot: unavailable merge base");
+  const mergeBase = await snapshotStep("merge-base", async () => {
+    const revision = pinnedMergeBase ?? (await git(["merge-base", base, head])).toString("utf8").trim();
+    if (!SHA.test(revision)) throw new Error("incomplete_snapshot: unavailable merge base");
+    return revision;
+  });
   const flags = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--no-abbrev"];
-  const raw = await git(["diff", ...flags, "--raw", "-z", mergeBase, head, "--"]);
-  const patch = await git(["diff", ...flags, "--patch", "--unified=3", mergeBase, head, "--"]);
-  const changes = parseRawChanges(raw);
-  const notebooks = new Map<DiffChange, string>();
-  for (const change of changes) {
-    if (!notebookChange(change) || changedFileExclusion(change.oldPath, change.newPath)) continue;
-    const views = [];
-    for (const [side, path, blob, mode] of [
-      ["base", change.oldPath, change.oldBlob, change.oldMode],
-      ["head", change.newPath, change.newBlob, change.newMode],
-    ]) {
-      if (!/\.ipynb$/i.test(path) || !/^100(?:644|755)$/.test(mode) || !SHA.test(blob)) continue;
-      const size = Number((await git(["cat-file", "-s", blob])).toString("utf8"));
-      if (size > 50 * 1024 * 1024) continue;
-      const cells = notebookCells((await git(["cat-file", "blob", blob], { maxBytes: 50 * 1024 * 1024 })).toString("utf8"));
-      if (cells !== null) views.push(`=== ${side}: ${path} ===\n${cells}`);
+  const changes = await snapshotStep("raw-changes", async () =>
+    parseRawChanges(await git(["diff", ...flags, "--raw", "-z", mergeBase, head, "--"])));
+  const revision = `${mergeBase}..${head}`;
+  // Keep the full immutable change inventory, but never generate text patches for excluded paths or notebooks.
+  const patchable = changes.filter(change => !changedFileExclusion(change.oldPath, change.newPath) && !notebookChange(change));
+  const patches = await snapshotStep("text-patch", async () => {
+    const sources = new Map<DiffChange, DiffSource>();
+    let remainingBytes = MAX_BYTES;
+    for (const { batch, paths } of patchBatches(patchable)) {
+      // Read the raw inventory of the *same invocation* as the patch. Fail closed if restricting
+      // paths altered rename detection, rather than assigning a block to the wrong change.
+      const combined = await git(["diff", ...flags, "--raw", "-z", "--patch", "--unified=3", mergeBase, head, "--", ...paths],
+        { maxBytes: remainingBytes });
+      remainingBytes -= combined.length;
+      const separator = combined.indexOf(Buffer.from([0, 0]));
+      if (separator < 0) throw new Error("incomplete_snapshot: raw/patch file coverage mismatch");
+      const actual = parseRawChanges(combined.subarray(0, separator + 1));
+      const expected = new Map(batch.map(change => [changeKey(change), change]));
+      if (actual.length !== batch.length || actual.some(change => !expected.has(changeKey(change)))) {
+        throw new Error("incomplete_snapshot: raw/patch file coverage mismatch");
+      }
+      const ordered = actual.map(change => expected.get(changeKey(change))!);
+      for (const source of diffSources(combined.subarray(separator + 2), ordered, revision)) sources.set(source.change, source);
     }
-    if (views.length) notebooks.set(change, views.join("\n\n"));
-  }
-  const sources = diffSources(patch, changes, `${mergeBase}..${head}`, notebooks);
+    if (sources.size !== patchable.length) throw new Error("incomplete_snapshot: raw/patch file coverage mismatch");
+    return sources;
+  });
+  const notebooks = new Map<DiffChange, string>();
+  await snapshotStep("notebook", async () => {
+    for (const change of changes) {
+      if (!notebookChange(change) || changedFileExclusion(change.oldPath, change.newPath)) continue;
+      const views = [];
+      for (const [side, path, blob, mode] of [
+        ["base", change.oldPath, change.oldBlob, change.oldMode],
+        ["head", change.newPath, change.newBlob, change.newMode],
+      ]) {
+        if (!/\.ipynb$/i.test(path) || !/^100(?:644|755)$/.test(mode) || !SHA.test(blob)) continue;
+        const size = Number((await git(["cat-file", "-s", blob])).toString("utf8"));
+        if (size > 50 * 1024 * 1024) continue;
+        const cells = notebookCells((await git(["cat-file", "blob", blob], { maxBytes: 50 * 1024 * 1024 })).toString("utf8"));
+        if (cells !== null) views.push(`=== ${side}: ${path} ===\n${cells}`);
+      }
+      if (views.length) notebooks.set(change, views.join("\n\n"));
+    }
+  });
+  const sources = changes.map(change => patches.get(change) ?? makeDiffSource(change, revision, undefined, notebooks.get(change)));
   return { base, head, mergeBase, changes, sources,
     async readFile(path, revision) {
       if (!path || path.startsWith("/") || path.includes("\\") || path.includes("\0") || path.split("/").some(p => p === ".." || p === "." || !p)) return null;
@@ -245,20 +333,25 @@ export async function withReviewRepository<T>(params: ReviewParams, consume: (re
   // Only consume merge_base_commit from compare, never its capped files/patch list.
   // https://docs.github.com/en/rest/commits/commits#compare-two-commits
   const comparison = await githubRequest<{ merge_base_commit: { sha: string } }>(`/repos/${params.owner}/${params.repo}/compare/${pr.base.sha}...${params.headSha}?per_page=1`, { token, signal });
-  const mergeBase = comparison.merge_base_commit?.sha;
-  if (!mergeBase || !SHA.test(mergeBase)) throw new Error("incomplete_snapshot: unavailable merge base");
+  const mergeBase = await snapshotStep("merge-base", () => {
+    const revision = comparison.merge_base_commit?.sha;
+    if (!revision || !SHA.test(revision)) throw new Error("incomplete_snapshot: unavailable merge base");
+    return revision;
+  });
   const directory = await mkdtemp(join(tmpdir(), "curator-pr-git-"));
   try {
     const command = (args: string[], env?: Record<string, string | undefined>) => safeGit(directory, args, { env,
       timeoutMs: Math.min(180000, budget?.remainingMs ?? 180000), signal: budget ? AbortSignal.timeout(Math.max(1, budget.remainingMs)) : undefined });
-    await command(["init", "--bare", "--template=", directory]);
+    await snapshotStep("prepare", () => command(["init", "--bare", "--template=", directory]));
     const env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
       GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic " + Buffer.from("x-access-token:" + token).toString("base64") };
-    await command(["remote", "add", "origin", `https://github.com/${params.owner}/${params.repo}.git`]);
-    await command(["config", "remote.origin.promisor", "true"]);
-    await command(["config", "remote.origin.partialclonefilter", "blob:none"]);
-    await command(["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "origin",
-      pr.base.sha, params.headSha, mergeBase], env);
+    await snapshotStep("prepare", async () => {
+      await command(["remote", "add", "origin", `https://github.com/${params.owner}/${params.repo}.git`]);
+      await command(["config", "remote.origin.promisor", "true"]);
+      await command(["config", "remote.origin.partialclonefilter", "blob:none"]);
+    });
+    await snapshotStep("fetch", () => command(["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "origin",
+      pr.base.sha, params.headSha, mergeBase], env));
     return await consume(await openReviewRepository(directory, pr.base.sha, params.headSha, env, mergeBase, budget));
   } finally { await rm(directory, { recursive: true, force: true }); }
 }

@@ -1,5 +1,4 @@
-import { LlmRequestError } from "@/lib/llm/chat";
-import { automaticallyRetryExecution, ExecutionBudgetError } from "@/lib/llm/execution";
+import { automaticallyRetryExecution } from "@/lib/llm/execution";
 import { hashText } from "./context-parts";
 import type { ContextLimits } from "./context-size";
 import { collectPrEvidence, renderPrEvidence, type EvidenceIssue } from "./pr-evidence";
@@ -8,6 +7,16 @@ import type { PrNode, PrPipelineOptions } from "./pr-pipeline";
 import type { ReconciledFinding } from "./store";
 import type { ReadWholeFileResult } from "@/lib/agent/whole-file-reader";
 import { repairSchema } from "./schema-repair";
+
+// The offline adapter and server can load the same error class through different module formats.
+function verificationFailure(error: unknown): Pick<EvidenceIssue, "reason" | "retryable"> {
+  if (error instanceof Error && (error.name === "ExecutionBudgetError" || error.name === "LlmRequestError") &&
+      "reason" in error && typeof error.reason === "string" && /^[a-z_]{1,48}$/.test(error.reason)) {
+    return { reason: error.reason, retryable: error.name === "LlmRequestError" && "retryable" in error && typeof error.retryable === "boolean"
+      ? error.retryable : automaticallyRetryExecution(error.reason) };
+  }
+  return { reason: "process_failure", retryable: false };
+}
 
 function decodeVerdicts(raw: string, ids: string[]) {
   try {
@@ -54,8 +63,7 @@ export async function verifyPrNode(node: PrNode, options: PrPipelineOptions, lim
         answer = await options.ask!(evidence.messages, { budget: options.budget, phase: "verify", maxOutputTokens: verifyLimits.outputTokens,
           reserveTokens: futureReserve, contextTokens: limits.contextTokens, fallbackContextTokens: options.fallback?.contextTokens });
       } catch (error) {
-        const reason = error instanceof ExecutionBudgetError || error instanceof LlmRequestError ? error.reason : "process_failure";
-        const retryable = error instanceof LlmRequestError ? error.retryable : automaticallyRetryExecution(reason);
+        const { reason, retryable } = verificationFailure(error);
         issues.push({ reason, retryable, detail: `Independent verification: ${reason}` });
         options.onEvent?.({ type: "pr_verification_failed", reason, retryable, candidates: ids });
         unresolved.push(...active.map(c => `Проверка не выполнена (${reason}): ${c.finding.title}`)); return;
@@ -69,8 +77,7 @@ export async function verifyPrNode(node: PrNode, options: PrPipelineOptions, lim
           limits: verifyLimits, budget: options.budget, reserve: futureReserve, store: options.store!, ask: options.ask!, fallbackContextTokens: options.fallback?.contextTokens });
         verdicts = repair.value; answer = repair.answer;
       } catch (error) {
-        const reason = error instanceof ExecutionBudgetError || error instanceof LlmRequestError ? error.reason : "process_failure";
-        issues.push({ reason, retryable: error instanceof LlmRequestError ? error.retryable : automaticallyRetryExecution(reason), detail: "Verifier format repair did not finish" });
+        issues.push({ ...verificationFailure(error), detail: "Verifier format repair did not finish" });
         unresolved.push(...active.map(c => `Не завершено исправление проверки: ${c.finding.title}`)); return;
       }
     }

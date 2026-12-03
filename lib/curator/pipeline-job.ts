@@ -6,7 +6,7 @@ import { initialMapPrompt, prContextPrompt, prContextVerifyPrompt, projectAuditP
 import { recentTokens } from "./store";
 import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
 
-export const CONTEXT_PIPELINE_VERSION = "context-v3.8";
+export const CONTEXT_PIPELINE_VERSION = "context-v3.9";
 export function pipelineConfigurationFingerprint(): string {
   const settings = ["LLM_PROVIDER", "LLM_MODEL", "AGENT_MODEL", "LLM_FALLBACK_PROVIDER", "LLM_FALLBACK_MODEL",
     "PR_CONTEXT_TOKENS", "PR_MODEL_MAX_OUTPUT_TOKENS", "INITIAL_MAP_CONTEXT_TOKENS", "LLM_FALLBACK_CONTEXT_TOKENS", "PR_TOKENS_PER_RUN", "OVERVIEW_TOKENS_PER_RUN", "PR_TIMEOUT_MS", "INITIAL_OVERVIEW_MODE", "TOKENS_PER_DAY", "TOKENS_PER_PROJECT_DAY",
@@ -25,6 +25,8 @@ export interface PipelineJobState {
   delivery?: "pending" | "delivered" | "not_applicable";
   reason?: string;
   configuration?: string;
+  budgetRequest?: { tokens: number; ignoreProject: boolean };
+  technicalAttempts?: number;
 }
 export function loadPipelineJob(jobId: number): PipelineJobState {
   const row = getDb().prepare("SELECT json_extract(payload,'$.contextPipeline') AS state FROM review_jobs WHERE id=?").get(jobId);
@@ -74,7 +76,7 @@ export function pipelineFailure(error: unknown): PipelineWaitError {
 /** No clock-based paid retries for a persistent blocker; wake only after configuration changes. */
 export function wakeChangedPipelineJobs(): number {
   const configuration = pipelineConfigurationFingerprint();
-  const rows = getDb().prepare("SELECT id, json_extract(payload,'$.contextPipeline.configuration') AS configuration FROM review_jobs WHERE status='queued' AND note='pipeline-blocked'").all();
+  const rows = getDb().prepare("SELECT id, json_extract(payload,'$.contextPipeline.configuration') AS configuration FROM review_jobs WHERE status='queued' AND note IN ('pipeline-blocked', 'budget-wait')").all();
   let woke = 0;
   for (const row of rows) if (row.configuration !== configuration) {
     getDb().prepare("UPDATE review_jobs SET note=NULL, run_after=datetime('now'), updated_at=datetime('now') WHERE id=? AND status='queued'").run(row.id);
@@ -82,6 +84,30 @@ export function wakeChangedPipelineJobs(): number {
   }
   return woke;
 }
+export function parkPipelineBudget(jobId: number, projectId: number, requirement?: { tokens: number; ignoreProject: boolean }): boolean {
+  const prior = loadPipelineJob(jobId);
+  const configuration = pipelineConfigurationFingerprint();
+  // A coarse preflight must not replace the exact price of the previously refused call.
+  const stored = prior.configuration === configuration ? prior.budgetRequest : undefined;
+  const request = stored && (!requirement || (stored.ignoreProject === requirement.ignoreProject && stored.tokens >= requirement.tokens))
+    ? stored : requirement;
+  if (prior.reason !== "daily_tokens" || prior.configuration !== configuration || requirement)
+    patchPipelineJob(jobId, { reason: "daily_tokens", recovery: "retryable", configuration, budgetRequest: request });
+  const now = Math.floor(Date.now() / 1000);
+  // An admission can also be denied by an in-flight reservation that settles early.
+  // Never poll the review executor itself just to check that reservation.
+  const wake = request ? pipelineBudgetWake(projectId, request.tokens, request.ignoreProject, now) : now + 3600;
+  return !!getDb().prepare(`UPDATE review_jobs SET status='queued', note='budget-wait', last_error=NULL,
+    run_after=datetime(?, 'unixepoch'), updated_at=datetime('now') WHERE id=? AND status IN ('queued', 'running')`)
+    .run(wake, jobId).changes;
+}
+
+export function countTechnicalPipelineFailure(jobId: number, reason: string): number {
+  const count = (loadPipelineJob(jobId).technicalAttempts ?? 0) + 1;
+  patchPipelineJob(jobId, { technicalAttempts: count, reason });
+  return count;
+}
+
 export function waitPipelineJob(jobId: number, wait: PipelineWaitError, delayMs: number): void {
   getDb().prepare("UPDATE review_jobs SET status='queued', note=?, last_error=?, run_after=datetime('now',?), updated_at=datetime('now') WHERE id=? AND status='running'")
     .run(wait.recovery === "blocked" ? "pipeline-blocked" : null, wait.message, `+${Math.max(1, Math.ceil(delayMs / 1000))} seconds`, jobId);
@@ -91,13 +117,14 @@ export function hasSavedPipelineFinal(jobId: number): boolean {
 }
 
 /** Admission liability, separate from billed UI usage: in-flight/unknown and unrecorded usage. */
-export function pipelineDailyLiability(projectId: number | null): number {
+const DAY_SECONDS = 86400;
+export function pipelineDailyLiability(projectId: number | null, now = Math.floor(Date.now() / 1000)): number {
   const rows = getDb().prepare(`SELECT j.id, j.status, j.kind, j.payload,
     COALESCE((SELECT SUM(COALESCE(a.tokens_in,0)+COALESCE(a.tokens_out,0)) FROM analyses a
-      WHERE json_extract(a.diagnostics_json,'$.jobId')=j.id AND a.created_at>datetime('now','-1 day')),0) AS billed
+      WHERE json_extract(a.diagnostics_json,'$.jobId')=j.id AND a.created_at>datetime(@since,'unixepoch')),0) AS billed
     FROM review_jobs j JOIN pull_requests pr ON pr.id=j.pull_request_id
-    WHERE (@projectId IS NULL OR pr.project_id=@projectId) AND j.updated_at>datetime('now','-1 day')`).all({ projectId });
-  const since = Date.now() - 86400000;
+    WHERE (@projectId IS NULL OR pr.project_id=@projectId) AND j.updated_at>datetime(@since,'unixepoch')`).all({ projectId, since: now - DAY_SECONDS });
+  const since = (now - DAY_SECONDS) * 1000;
   let liability = 0;
   for (const row of rows) {
     const payload = JSON.parse(String(row.payload)) as { reviewMode?: string; initialMapMode?: string; contextPipeline?: PipelineJobState; checkpoint?: { budget?: ExecutionBudgetSnapshot } };
@@ -115,6 +142,45 @@ export function admitPipelineDailyCall(jobId: number, requestTokens: number, ign
   if (!row) throw new Error("Pipeline job no longer exists");
   const total = Number(process.env.TOKENS_PER_DAY ?? 5000000), project = Number(process.env.TOKENS_PER_PROJECT_DAY ?? 1000000);
   if (total > 0 && requestTokens > total || !ignoreProject && project > 0 && requestTokens > project) throw new ExecutionBudgetError("daily_capacity");
-  if (total > 0 && recentTokens(null) + pipelineDailyLiability(null) + requestTokens > total ||
-    !ignoreProject && project > 0 && recentTokens(Number(row.project)) + pipelineDailyLiability(Number(row.project)) + requestTokens > project) throw new ExecutionBudgetError("daily_tokens");
+  if (!pipelineBudgetFits(Number(row.project), requestTokens, ignoreProject, Math.floor(Date.now() / 1000))) {
+    patchPipelineJob(jobId, { budgetRequest: { tokens: requestTokens, ignoreProject } });
+    throw new ExecutionBudgetError("daily_tokens");
+  }
+}
+
+/** A running reservation can settle cheaply before its projected 24-hour expiry. */
+export function wakeAffordablePipelineBudgetJobs(): number {
+  const db = getDb();
+  const waiting = db.prepare(`SELECT j.id, pr.project_id AS project
+    FROM review_jobs j JOIN pull_requests pr ON pr.id=j.pull_request_id
+    WHERE j.status='queued' AND j.note='budget-wait' AND j.run_after>datetime('now')
+      AND json_extract(j.payload,'$.contextPipeline.budgetRequest.tokens') IS NOT NULL`).all();
+  const wake = db.prepare("UPDATE review_jobs SET run_after=datetime('now') WHERE id=? AND status='queued' AND note='budget-wait'");
+  let count = 0;
+  for (const row of waiting)
+    if (resumeBudgetWait(Number(row.id), Number(row.project))) count += Number(wake.run(row.id).changes);
+  return count;
+}
+
+export function resumeBudgetWait(jobId: number, projectId: number): boolean {
+  const request = loadPipelineJob(jobId).budgetRequest;
+  return !request || pipelineBudgetFits(projectId, request.tokens, request.ignoreProject, Math.floor(Date.now() / 1000));
+}
+
+function pipelineBudgetFits(projectId: number, tokens: number, ignoreProject: boolean, at: number): boolean {
+  const total = Number(process.env.TOKENS_PER_DAY ?? 5000000), project = Number(process.env.TOKENS_PER_PROJECT_DAY ?? 1000000);
+  return !(total > 0 && recentTokens(null, at) + pipelineDailyLiability(null, at) + tokens > total ||
+    !ignoreProject && project > 0 && recentTokens(projectId, at) + pipelineDailyLiability(projectId, at) + tokens > project);
+}
+
+/** First second when the known rolling charges and reservations no longer block a call. */
+export function pipelineBudgetWake(projectId: number, tokens: number, ignoreProject: boolean, now: number): number {
+  let lo = now + 1, hi = now + DAY_SECONDS + 1;
+  // The projection has no new charges. On each later admission the actual budget is checked again.
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (pipelineBudgetFits(projectId, tokens, ignoreProject, mid)) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
 }

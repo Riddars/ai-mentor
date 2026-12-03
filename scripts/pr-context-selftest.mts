@@ -27,10 +27,15 @@ async function commit(parent?: string) {
 try {
   await safeGit(gitDir, ["init", "--bare", "--template=", gitDir]);
   const old = await blob("return 1;\r\n"), same = await blob("rename content\n"), link = await blob("../outside");
+  const literalPath = "literal[a].ts";
+  const cherry = await blob("allowed rename source\n");
+  const excludedRename = await blob("RESTRICTED_RENAME_SOURCE\n");
   const weird = "странный\t путь.txt";
   await index([["100644", old, "a.ts"], ["100644", same, "old name.txt"], ["100644", same, "deleted.txt"],
     ["100644", old, "mode.sh"], ["100644", old, weird], ["120000", link, "link"],
-    ["100644", await blob("OLD_SECRET"), ".env"], ["100644", await blob("x".repeat(60000)), "giant.json"]]);
+    ["100644", await blob("OLD_SECRET"), ".env"], ["100644", await blob("x".repeat(60000)), "giant.json"],
+    ["100644", old, literalPath], ["100644", old, "literala.ts"], ["100644", old, "repacked.ts"], ["120000", link, "type.ts"],
+    ["100644", cherry, "old-code.ts"], ["100644", excludedRename, "private-data.csv"], ["100644", old, "deleted-code.ts"]]);
   const base = await commit();
   const fresh = await blob("return 2;\r\n");
   await index([["100644", fresh, "a.ts"], ["0", "0".repeat(40), "old name.txt"], ["100644", same, "new name.txt"],
@@ -40,10 +45,19 @@ try {
     ["120000", link, "outside.md"],
     ["100644", await blob("я😀".repeat(25000)), "giant.json"], ["100644", await blob(Buffer.from([0, 1, 2])), "binary.bin"],
     ["100644", await blob("CSV_VALUES_MUST_NOT_LEAK\n1,2\n"), "dataset.csv"],
+    ["0", "0".repeat(40), "repacked.ts"],
+    ["100644", await blob(Buffer.alloc(129 * 1024 * 1024, "0,1\n")), "repacked.ts/giant.csv"],
+    ["100644", fresh, literalPath], ["100644", fresh, "literala.ts"], ["0", "0".repeat(40), "deleted-code.ts"], ["100644", fresh, "type.ts"],
+    ["100644", fresh, "\u6570\u636e"], ["100644", fresh, "\u6570\u636e.ts"],
+    ["0", "0".repeat(40), "old-code.ts"], ["100644", cherry, "renamed-code.ts"],
+    ["0", "0".repeat(40), "private-data.csv"], ["100644", excludedRename, "formerly-data.ts"],
     ["100644", await blob(JSON.stringify({ cells: [{ cell_type: "code", source: ["print('notebook source')"],
       outputs: [{ text: "NOTEBOOK_OUTPUT_MUST_NOT_LEAK" }] }] })), "work.ipynb"],
     ["160000", base, "submodule"], ...Array.from({ length: 310 }, (_, i): [string, string, string] => ["100644", fresh, `many/${i}.ts`])]);
   const head = await commit(base);
+  await assert.rejects(openReviewRepository(gitDir, base, head, undefined, "invalid"), {
+    snapshotStage: "merge-base", snapshotDetail: "missing-merge-base",
+  });
   const repository = await openReviewRepository(gitDir, base, head);
   assert.ok(repository.changes.length > 300);
   assert.ok(repository.changes.some(c => c.status.startsWith("R")));
@@ -56,9 +70,21 @@ try {
   assert.equal(await repository.readFile("restricted.md", "head"), null);
   assert.equal(await repository.readFile("outside.md", "head"), null);
   const sources = repository.sources;
+  assert.equal(sources.length, repository.changes.length);
+  assert.ok(sources.find(s => s.path === "repacked.ts/giant.csv")?.omittedReason, "patch over 128 MiB is never generated");
+  assert.ok(sources.find(s => s.path === "repacked.ts" && s.change.status === "D")?.hunks.length);
+  assert.ok(sources.find(s => s.path === "deleted-code.ts" && s.change.status === "D")?.hunks.length);
+  assert.ok(sources.find(s => s.path === "renamed-code.ts" && s.change.oldPath === "old-code.ts" && s.change.status === "R100"));
+  assert.ok(sources.find(s => s.path === "formerly-data.ts" && s.change.oldPath === "private-data.csv")?.omittedReason);
+  assert.ok(sources.find(s => s.path === literalPath)?.hunks.length);
+  assert.equal(sources.find(s => s.path === "type.ts" && s.change.status === "T")?.hunks.length, 2);
+  assert.ok(sources.find(s => s.path === "\u6570\u636e")?.omittedReason);
+  assert.ok(sources.find(s => s.path === "\u6570\u636e.ts")?.hunks.length);
+  assert.equal(await repository.readFile("formerly-data.ts", "head"), null);
   const rendered = (await Promise.all(sources.map(s => unitText(sourceUnit(s))))).join("\n");
   assert.ok(!rendered.includes("NEW_SECRET"));
   assert.ok(!rendered.includes("CSV_VALUES_MUST_NOT_LEAK"));
+  assert.ok(!rendered.includes("RESTRICTED_RENAME_SOURCE"));
   assert.ok(!rendered.includes("NOTEBOOK_OUTPUT_MUST_NOT_LEAK"));
   assert.ok(rendered.includes("print('notebook source')"));
   const parts = await packContext(sources, { version: "pr-test", limits: { contextTokens: 8000, outputTokens: 1000 }, split: splitDiffUnit,

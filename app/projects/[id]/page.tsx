@@ -23,6 +23,7 @@ import {
 import {
   areaLabel,
   findingStatusLabel,
+  fullDate,
   isOpenStatus,
   outcomeLabel,
   prLabel,
@@ -138,9 +139,9 @@ export default async function ProjectPage({
                     <li key={u.prId} className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
                       <span>
                         <span className="font-medium">PR #{u.number}</span>
-                        <span className="text-muted-foreground"> · {unreviewedReason(u.status, u.note)}</span>
+                        <span className="text-muted-foreground"> · {unreviewedReason(u.status, u.note, u.nextRunAt)}</span>
                       </span>
-                      <RestartReviewButton prId={u.prId} disabled={u.status === "running"} />
+                      <RestartReviewButton prId={u.prId} disabled={u.status === "running" || (u.status === "queued" && u.note === "budget-wait")} />
                     </li>
                   ))}
                 </ul>
@@ -260,7 +261,8 @@ function overviewState(status: JobStatus | null, last: AnalysisRow | null): stri
   return done;
 }
 
-function unreviewedReason(status: string, note: string | null): string {
+function unreviewedReason(status: string, note: string | null, nextRunAt: string): string {
+  if (status === "queued" && note === "budget-wait") return `ожидает бюджета, следующая проверка: ${fullDate(nextRunAt)}`;
   if (note === "pipeline-blocked") return "ожидает изменения настройки сервиса";
   if (note === "limited") return "разбор с ограничениями";
   if (status === "failed") return "разбор не удался";

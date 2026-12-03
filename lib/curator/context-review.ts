@@ -30,17 +30,21 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
   const configuration = pipelineConfigurationFingerprint();
   let input: Awaited<ReturnType<typeof collectFullReviewContext>> | undefined;
   let result: PrPipelineResult | undefined;
-  const record = (outcome: "ok" | "partial" | "error" | "stale", reason?: string) => saveReviewResult(() => {
+  let snapshotFailure: { stage: string; detail: string } | undefined;
+  const record = (outcome: "ok" | "partial" | "error" | "stale" | "budget_wait", reason?: string) => saveReviewResult(() => {
     execution.persist();
     const charged = getDb().prepare(`SELECT COALESCE(SUM(tokens_in),0) AS input, COALESCE(SUM(tokens_out),0) AS output
       FROM analyses WHERE json_extract(diagnostics_json,'$.jobId')=?`).get(jobId) as { input: number; output: number };
+    const tokensIn = Math.max(0, budget.spent.input - charged.input);
+    const tokensOut = Math.max(0, budget.spent.output - charged.output);
+    if (outcome === "budget_wait" && tokensIn + tokensOut === 0) return null;
     const id = recordAnalysis({ prId, headSha: params.headSha, trigger: "commit", outcome, mode: "context",
       provider: [...new Set(budget.calls.map(c => c.provider))].join("+") || targets.primary.provider,
-      model: targets.primary.model.id, materials: input?.materials, summary: result?.result.summary ?? reason,
-      rawResponse: result ? JSON.stringify(result.result) : reason, tokensIn: Math.max(0, budget.spent.input - charged.input),
-      tokensOut: Math.max(0, budget.spent.output - charged.output),
+      model: targets.primary.model.id, materials: outcome === "budget_wait" ? undefined : input?.materials, summary: reason ?? result?.result.summary,
+      rawResponse: result && outcome !== "budget_wait" ? JSON.stringify(result.result) : reason, tokensIn, tokensOut,
       overviewReason: outcome === "ok" || outcome === "partial" ? result?.result.refreshOverview : null });
-    saveAnalysisDiagnostics(id, { ...result?.diagnostics, version: 1, jobId, reason: reason ?? (result?.quality === "complete" ? "completed" : "limited"), budget: budget.snapshot(), calls: budget.calls,
+    if (outcome === "budget_wait") saveAnalysisDiagnostics(id, { version: 1, jobId, reason });
+    else saveAnalysisDiagnostics(id, { ...result?.diagnostics, snapshotFailure, version: 1, jobId, reason: reason ?? (result?.quality === "complete" ? "completed" : "limited"), budget: budget.snapshot(), calls: budget.calls,
       quality: result?.quality ?? "not_reviewed", recovery: outcome === "ok" || outcome === "partial" ? "terminal" : loadPipelineJob(jobId).recovery,
       delivery: outcome === "ok" || outcome === "partial" ? "pending" : "not_applicable", configuration });
     return id;
@@ -85,7 +89,7 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
     if (context.isCurrent && !context.isCurrent()) throw new StaleReviewError();
     return saveReviewResult(() => {
       const outcome = completed.quality === "complete" ? "ok" : "partial";
-      const analysisId = record(outcome);
+      const analysisId = record(outcome)!;
       const { statusChanges, kept } = applyReconciliation(prId, analysisId, completed.result, {
         allowedPriorIds: new Set(captured.prior.map(p => p.id)), reopenableIds: new Set(captured.dismissed.map(p => p.id)),
         allowNew: true, changed: completed.changed, fixesFinal, finalFixIds, branch: params.headRef ?? getPullRequest(prId)?.headRef ?? null,
@@ -102,7 +106,14 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
     const failure = pipelineFailure(error);
     const wait = context.cacheOnly && failure.reason === "token_limit" ? new PipelineWaitError("daily_tokens", "retryable") : failure;
     patchPipelineJob(jobId, { quality: result?.quality ?? "not_reviewed", recovery: wait.recovery, reason: wait.reason, configuration });
-    record("error", wait.reason);
+    if (error && typeof error === "object" && "snapshotStage" in error && "snapshotDetail" in error) {
+      const safe = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9_-]{1,60}$/i.test(value);
+      if (safe(error.snapshotStage) && safe(error.snapshotDetail)) {
+        snapshotFailure = { stage: error.snapshotStage, detail: error.snapshotDetail };
+        recordJobEvent(jobId, { type: "pr_snapshot_failed", reason: wait.reason, ...snapshotFailure });
+      }
+    }
+    record(wait.reason === "daily_tokens" ? "budget_wait" : "error", wait.reason);
     throw wait;
   } finally { execution.persist(); }
 }

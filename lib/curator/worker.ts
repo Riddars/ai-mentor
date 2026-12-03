@@ -9,7 +9,7 @@ import { isProjectMember } from "@/lib/github/members";
 import { acknowledgePullRequest, acknowledgeStudentComment } from "@/lib/curator/acknowledgements";
 import { memoryGap } from "@/lib/curator/memory";
 import { recordJobEvent } from "@/lib/curator/diagnostics";
-import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal, pipelineDailyLiability, waitPipelineJob, wakeChangedPipelineJobs } from "./pipeline-job";
+import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal, pipelineDailyLiability, parkPipelineBudget, resumeBudgetWait, countTechnicalPipelineFailure, waitPipelineJob, wakeChangedPipelineJobs, wakeAffordablePipelineBudgetJobs } from "./pipeline-job";
 import { executeProjectAuditJob } from "./project-audit";
 import { syncProjectFindingsIssues } from "./project-findings-issue";
 import { completedAudit } from "./project-audit-store";
@@ -223,6 +223,10 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
     return;
   }
 
+  if (job.note === "budget-wait" && !resumeBudgetWait(job.id, job.projectId)) {
+    parkPipelineBudget(job.id, job.projectId);
+    return;
+  }
   const recent = recentAnalysesOfProject(job.projectId);
   // An overview starts only with room for its whole run left in the budgets. One a person asked
   // for (button, resume) is not held back by the project's budget, only by the service's.
@@ -253,6 +257,10 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
   const contextAudit = job.kind === "project_audit";
   const contextOverview = job.kind === "overview" && (job.payload as { initialMapMode?: string }).initialMapMode === "parts";
   const cacheOnly = !!overLimit && (contextReview || contextOverview || contextAudit) && hasSavedPipelineFinal(job.id);
+  if (overLimit && !cacheOnly && contextReview && overLimit !== NOT_REVIEWED_LIMIT) {
+    parkPipelineBudget(job.id, job.projectId, { tokens: reserve + 1, ignoreProject: asked });
+    return;
+  }
   if (overLimit && !cacheOnly) {
     if (await concludeIfOpen(job, overLimit, deps)) {
       markCheckConcluded(job.id, overLimit === NOT_REVIEWED_LIMIT ? "limit" : "budget");
@@ -282,15 +290,21 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
     finishCompleted();
   } catch (error) {
     if (error instanceof PipelineWaitError) {
+      if (contextReview && error.reason === "daily_tokens") {
+        parkPipelineBudget(job.id, job.projectId);
+        return;
+      }
       recordJobEvent(job.id, { type: "pipeline_wait", reason: error.reason, recovery: error.recovery });
+      const technicalAttempts = contextReview && error.recovery === "retryable" ? countTechnicalPipelineFailure(job.id, error.reason) : 0;
       const age = Date.now() - (parseDbDate(job.createdAt)?.getTime() ?? Date.now());
-      if (error.recovery === "retryable" && error.reason !== "daily_tokens" && age >= settings.retryWindowMs) {
+      if (technicalAttempts >= 3 || (!contextReview && error.recovery === "retryable" && error.reason !== "daily_tokens" && age >= settings.retryWindowMs)) {
         await concludeIfOpen(job, `Разбор не завершён: ${error.reason}. Подробности сохранены руководителю.`, deps);
         finishJob(job.id, "failed", error.reason);
         await deps.reportFailure(job).catch(e => console.error("[queue] failed to report pipeline failure", e));
       } else {
         await concludeIfOpen(job, error.recovery === "blocked" ? `Разбор ожидает настройки сервиса: ${error.reason}. Сотруднику не нужно создавать новый PR.` : `Сервис временно недоступен (${error.reason}). Повторим автоматически.`, deps);
-        waitPipelineJob(job.id, error, error.reason === "daily_tokens" ? 3600000 : Math.min(2 ** Math.min(job.attempts, 5), 30) * 60000);
+        const waitMinutes = error.reason === "daily_tokens" ? 60 : contextReview ? 2 ** Math.max(0, technicalAttempts - 1) : Math.min(2 ** Math.min(job.attempts, 5), 30);
+        waitPipelineJob(job.id, error, waitMinutes * 60000);
       }
       return;
     }
@@ -479,6 +493,7 @@ async function sendHeartbeat(url: string): Promise<void> {
 
 const inFlight = new Set<number>();
 let lastActivitySweep = 0;
+let lastBudgetRecheck = 0;
 let lastSweep = 0;
 let lastHeartbeat = 0;
 let nextFindingsIssueSync = 0;
@@ -499,6 +514,10 @@ async function tick(): Promise<void> {
   const free = settings.concurrency - inFlight.size;
   if (free > 0) {
     wakeChangedPipelineJobs();
+    if (Date.now() - lastBudgetRecheck >= 60_000) {
+      lastBudgetRecheck = Date.now();
+      wakeAffordablePipelineBudgetJobs();
+    }
     for (const job of listDueJobs(settings.concurrency)) {
       if (inFlight.size >= settings.concurrency) break;
       if (inFlight.has(job.id)) continue;

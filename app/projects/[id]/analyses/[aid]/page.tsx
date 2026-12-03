@@ -52,6 +52,7 @@ export default async function AnalysisPage({
   const model = [analysis.provider, analysis.model].filter(Boolean).join(" / ");
   const diagnostics = getAnalysisDiagnostics(analysis.id);
   const calls = diagnosticRows(diagnostics?.calls);
+  const snapshotFailure = diagnosticObject(diagnostics?.snapshotFailure);
   const research = diagnosticObject(diagnostics?.research);
   const delivery = diagnosticObject(diagnostics?.delivery);
   const limits = diagnosticObject(diagnostics?.limits);
@@ -121,6 +122,9 @@ export default async function AnalysisPage({
                 <CardBody className="flex flex-col gap-4 pt-0 text-sm">
                   <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-2">
                     {reason && <><dt className="text-muted-foreground">Причина завершения</dt><dd>{diagnosticReasonLabel(reason)}</dd></>}
+                    {typeof snapshotFailure?.stage === "string" && typeof snapshotFailure.detail === "string" && (
+                      <><dt className="text-muted-foreground">Этап подготовки Git</dt><dd>{snapshotFailure.stage} ({snapshotFailure.detail})</dd></>
+                    )}
                     {duration !== null && <><dt className="text-muted-foreground">{typeof diagnostics.durationMs === "number" ? "Длительность" : "Время запросов"}</dt><dd>{formatDuration(duration)}</dd></>}
                     {typeof (diagnostics.attempt ?? diagnostics.attempts) === "number" && <><dt className="text-muted-foreground">Модельная попытка</dt><dd>{numberText(diagnostics.attempt ?? diagnostics.attempts)}</dd></>}
                     {typeof toolCalls === "number" && <><dt className="text-muted-foreground">Вызовы инструментов</dt><dd>{numberText(toolCalls)}{typeof limits?.maxToolCalls === "number" ? ` / ${numberText(limits.maxToolCalls)}` : ""}</dd></>}
