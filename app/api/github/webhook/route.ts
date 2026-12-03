@@ -9,13 +9,13 @@ import { isProjectMember } from "@/lib/github/members";
 import { handlePullRequest } from "@/lib/curator/simulate";
 import { handlePullRequestClosed, startCommitReview, type ClosedPullRequest } from "@/lib/curator/review";
 import { acknowledgePullRequest, acknowledgeStudentComment } from "@/lib/curator/acknowledgements";
+import { intakeStudentComment } from "@/lib/curator/reply-backfill";
 import {
   findProjectForRepository,
   recordProjectActivity,
   forgetEvent,
   recordEventOnce,
   removeParticipant,
-  saveReplyAndEnqueue,
   upsertParticipant,
   upsertPullRequest,
 } from "@/lib/curator/store";
@@ -220,41 +220,16 @@ export async function POST(req: Request) {
       payload.sender?.type !== "Bot" &&
       payload.installation?.id !== undefined
     ) {
-      let commenterIsMember: boolean;
       try {
-        commenterIsMember = await memberOf(
-          payload.comment?.user?.login,
-          payload.comment?.author_association,
-        );
-      } catch (error) {
-        return failed("failed to check the comment author", error);
-      }
-      if (!commenterIsMember) {
-        return Response.json({ ok: true, ignored: "comment author is not a project member" });
-      }
-      // Ответ студента без нового коммита: сохраняем сразу (повтор задачи его не потеряет),
-      // сверку по объяснению выполнит очередь (без check-run).
-      saveReplyAndEnqueue({
-        prId: upsertPullRequest(project.id, payload.issue.number),
-        commentId: payload.comment.id,
-        login: payload.comment.user?.login ?? null,
-        body: payload.comment.body ?? "",
-        payload: {
-          owner: project.owner,
-          repo: project.repo,
-          prNumber: payload.issue.number,
-          installationId: payload.installation.id,
-          commentId: payload.comment.id,
-        },
-      });
-      try {
+        const intake = await intakeStudentComment(project, payload.issue.number, payload.installation.id, payload.comment);
+        if (intake === "ignored") return Response.json({ ok: true, ignored: "comment is not an eligible student reply" });
         await acknowledgeStudentComment({
           owner: project.owner, repo: project.repo,
           prNumber: payload.issue.number, installationId: payload.installation.id,
           commentId: payload.comment.id,
         });
       } catch (error) {
-        return failed("failed to acknowledge a student comment", error);
+        return failed("failed to handle a student comment", error);
       }
     } else if (isRerun && config.reviewer === "llm" && payload.installation?.id !== undefined) {
       // «Re-run» у проверки в GitHub — разобрать этот коммит заново.

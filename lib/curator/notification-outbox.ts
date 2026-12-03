@@ -1,0 +1,40 @@
+import { getDb } from "@/lib/db";
+
+type Destination = { owner: string; repo: string; installationId: number; prNumber: number };
+export type ReviewNotification = Destination & (
+  | { kind: "ack-pr" }
+  | { kind: "ack-comment"; commentId: number }
+  | { kind: "check"; checkRunId: number; conclusion: "neutral" | "success"; summary: string }
+);
+
+export function enqueueReviewNotification(prId: number, effect: ReviewNotification): void {
+  const key = effect.kind === "check" ? `check:${effect.checkRunId}` : effect.kind === "ack-comment" ? `comment:${effect.commentId}` : "pr";
+  getDb().prepare(`INSERT INTO review_notifications(pull_request_id, effect_key, payload)
+    VALUES (?, ?, ?) ON CONFLICT(pull_request_id, effect_key) DO NOTHING`).run(prId, key, JSON.stringify(effect));
+}
+
+type Claimed = { id: number; prId: number; payload: string; attempts: number; lease: number };
+
+/** A separate, crash-safe queue. A conditional lease also prevents two workers claiming a row. */
+export async function drainReviewNotifications(deliver: (effect: ReviewNotification, prId: number) => Promise<void>): Promise<void> {
+  const db = getDb();
+  const claim = db.prepare(`UPDATE review_notifications SET lease_until=unixepoch()+600, attempts=attempts+1
+    WHERE id=(SELECT id FROM review_notifications WHERE sent_at IS NULL AND run_after<=unixepoch()
+      AND lease_until<=unixepoch() ORDER BY run_after, id LIMIT 1)
+    RETURNING id, pull_request_id AS prId, payload, attempts, lease_until AS lease`);
+  const finish = db.prepare("UPDATE review_notifications SET sent_at=unixepoch(), lease_until=0 WHERE id=? AND lease_until=?");
+  const later = db.prepare("UPDATE review_notifications SET run_after=unixepoch()+?, lease_until=0 WHERE id=? AND lease_until=?");
+  const tasks = Array.from({ length: 4 }, async () => {
+    const row = claim.get() as Claimed | undefined;
+    if (!row) return;
+    try {
+      const effect = JSON.parse(row.payload) as ReviewNotification;
+      await deliver(effect, row.prId);
+      finish.run(row.id, row.lease);
+    } catch {
+      later.run(Math.min(3600, 60 * 2 ** Math.min(6, row.attempts - 1)), row.id, row.lease);
+      console.warn(`[notifications] delivery ${row.id} attempt ${row.attempts} will retry`);
+    }
+  });
+  await Promise.all(tasks);
+}

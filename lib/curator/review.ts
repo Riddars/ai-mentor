@@ -2,6 +2,7 @@ import { publicText } from "@/lib/github/public-text";
 import { projectFindingsIssueNumber } from "@/lib/curator/project-findings-issue";
 export { publicText } from "@/lib/github/public-text";
 import { withPrLock } from "@/lib/curator/pr-lock";
+import { enqueueReviewNotification } from "./notification-outbox";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken } from "@/lib/github/auth";
 import { concludeCheckRun, createCheckRun } from "@/lib/github/checks";
@@ -29,7 +30,6 @@ import {
   adoptMergedBranchFindings,
   applyReconciliation,
   enqueueCommitJob,
-  finishJob,
   getJobCheckRun,
   getPullRequest,
   setJobCheckRun,
@@ -666,20 +666,18 @@ async function startCommitReviewLocked(
     return "skipped";
   }
   const settings = queueSettings();
-  const { jobId, supersededCheckRunIds } = enqueueCommitJob({
+  const { jobId } = enqueueCommitJob({
     prId,
     headSha: params.headSha,
     payload: params,
     delayMs: source === "webhook" ? settings.debounceMs : 0,
     deadlineMs: settings.deadlineMs,
+    onSupersededCheck: checkRunId => enqueueReviewNotification(prId, {
+      owner: params.owner, repo: params.repo, installationId: params.installationId, prNumber: params.prNumber,
+      kind: "check", checkRunId, conclusion: "neutral", summary: "Не разобрано: заменён новым коммитом — разбирается последний.",
+    }),
   });
   if (jobId === null) return "skipped";
-
-  for (const id of supersededCheckRunIds) {
-    await concludeUnreviewedCheck(params, id, "Не разобрано: заменён новым коммитом — разбирается последний.").catch(
-      (error) => console.error(`[curator] failed to conclude replaced check ${id}:`, error),
-    );
-  }
   // A post-merge recovery has no merge check to create or hold open.
   if (params.state === "merged") return "queued";
 
@@ -691,19 +689,19 @@ async function startCommitReviewLocked(
       headSha: params.headSha,
       installationId: params.installationId,
     });
-  } catch (error) {
-    finishJob(jobId, "superseded", "failed to create the check-run");
-    throw error;
+  } catch {
+    // The informational check does not gate the student review or its comment.
+    console.warn(`[curator] informational check could not be created for job ${jobId}; review stays queued`);
+    return "queued";
   }
-  const checkJobStatus = setJobCheckRun(jobId, checkRunId);
-  if (checkJobStatus === "done") {
-    // The review finished before the check existed — use its actual outcome.
-    const outcome = latestCommitAnalysisOutcome(prId, params.headSha);
-    if (outcome === "ok") await concludeCheck(params, checkRunId, "Разбор изменений завершён.");
-    else await concludeUnreviewedCheck(params, checkRunId, "Не разобрано: разбор не завершился успешно.");
-  } else if (checkJobStatus === "superseded" || checkJobStatus === "failed") {
-    await concludeUnreviewedCheck(params, checkRunId, "Не разобрано: задача завершилась до создания проверки.");
-  }
+  saveReviewResult(() => {
+    const status = setJobCheckRun(jobId, checkRunId);
+    if (status !== "done" && status !== "superseded" && status !== "failed") return;
+    const ok = status === "done" && latestCommitAnalysisOutcome(prId, params.headSha) === "ok";
+    enqueueReviewNotification(prId, { owner: params.owner, repo: params.repo, installationId: params.installationId, prNumber: params.prNumber,
+      kind: "check", checkRunId, conclusion: ok ? "success" : "neutral",
+      summary: ok ? "Разбор изменений завершён." : "Не разобрано: задача завершилась до создания проверки." });
+  });
   return "queued";
 }
 
@@ -832,13 +830,10 @@ async function handlePullRequestClosedLocked(
     }, "merge");
     return;
   }
-  for (const checkRunId of supersedeCommitJobs(prId)) {
-    await concludeUnreviewedCheck(
-      { owner: project.owner, repo: project.repo, installationId },
-      checkRunId,
-      "Pull request закрыт без слияния — разбор не нужен.",
-    ).catch((error) => console.error(`[curator] failed to conclude check ${checkRunId}:`, error));
-  }
+  supersedeCommitJobs(prId, checkRunId => enqueueReviewNotification(prId, {
+    owner: project.owner, repo: project.repo, installationId, prNumber: number,
+    kind: "check", checkRunId, conclusion: "neutral", summary: "Pull request закрыт без слияния — разбор не нужен.",
+  }));
 }
 
 /** The PR moved on (new commit) or was closed without merge while it was being reviewed. */

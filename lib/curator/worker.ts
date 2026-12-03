@@ -6,7 +6,9 @@ import { getConfig } from "@/lib/config";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken, getRepoInstallationId } from "@/lib/github/auth";
 import { isProjectMember } from "@/lib/github/members";
-import { acknowledgePullRequest, acknowledgeStudentComment } from "@/lib/curator/acknowledgements";
+import { acknowledgePullRequest, acknowledgeStudentComment, deliverAcknowledgement } from "@/lib/curator/acknowledgements";
+import { drainReviewNotifications, enqueueReviewNotification, type ReviewNotification } from "./notification-outbox";
+import { recoverStudentComments } from "./reply-backfill";
 import { memoryGap } from "@/lib/curator/memory";
 import { recordJobEvent } from "@/lib/curator/diagnostics";
 import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal, pipelineDailyLiability, parkPipelineBudget, resumeBudgetWait, countTechnicalPipelineFailure, waitPipelineJob, wakeChangedPipelineJobs, wakeAffordablePipelineBudgetJobs } from "./pipeline-job";
@@ -34,6 +36,8 @@ import {
   mergedSyncSince,
   getProject,
   getJobAttempts,
+  getJobCheckRun,
+  saveReviewResult,
   listAllProjects,
   listDueJobs,
   listOpenPullRequestNumbers,
@@ -82,12 +86,12 @@ export interface WorkerDeps {
 const realDeps: WorkerDeps = {
   runCommit: async (job, options) => {
     const params = job.payload as ReviewParams;
-    await acknowledgePullRequest(params);
+    void acknowledgePullRequest(params).catch(() => console.warn(`[notifications] failed to queue ACK for job ${job.id}`));
     await executeCommitJob(params, job.prId, job.id, job.attempts, options?.cacheOnly);
   },
   runComment: async (job) => {
     const params = job.payload as CommentReviewParams;
-    await acknowledgeStudentComment(params);
+    void acknowledgeStudentComment(params).catch(() => console.warn(`[notifications] failed to queue ACK for job ${job.id}`));
     await executeCommentJob(params, job.id);
   },
   runAudit: (job, options) => executeProjectAuditJob(job, options?.cacheOnly),
@@ -324,8 +328,15 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
         rescheduleJob(job.id, { delayMs: 60_000 }, "failed to refresh changed PR");
         return;
       }
-      await concludeIfOpen(job, "Заменён новым коммитом — разбирается последний.", deps);
-      finishJob(job.id, "superseded");
+      saveReviewResult(() => {
+        const checkRunId = getJobCheckRun(job.id);
+        const { owner, repo, installationId, prNumber } = job.payload as ReviewParams;
+        if (checkRunId !== null && !job.checkConcluded) enqueueReviewNotification(job.prId, {
+          owner, repo, installationId, prNumber, kind: "check", checkRunId,
+          conclusion: "neutral", summary: "Заменён новым коммитом — разбирается последний.",
+        });
+        finishJob(job.id, "superseded");
+      });
       return;
     }
     const message = error instanceof Error ? error.message : String(error);
@@ -419,8 +430,10 @@ async function syncOpenPullRequests(): Promise<void> {
         markProgress();
         if (batch.length < 100) break;
       }
-      if (project.status === "paused") {
-        for (const pr of pulls) await notifyPausedPullRequest({projectId: project.id, number: pr.number, installationId});
+      const currentStatus = getProject(project.id)?.status;
+      if (currentStatus !== "active") {
+        if (currentStatus === "paused")
+          for (const pr of pulls) await notifyPausedPullRequest({projectId: project.id, number: pr.number, installationId});
         continue;
       }
       // All pages were received: absent PRs can safely be reconciled as closed.
@@ -492,23 +505,56 @@ async function sendHeartbeat(url: string): Promise<void> {
 }
 
 const inFlight = new Set<number>();
-let lastActivitySweep = 0;
 let lastBudgetRecheck = 0;
-let lastSweep = 0;
-let lastHeartbeat = 0;
-let nextFindingsIssueSync = 0;
-let syncingFindingsIssues = false;
+
+/** Dispatch calls these without waiting; each maintenance job has its own single-flight guard. */
+export function backgroundReviewTask(label: string, interval: number, run: () => Promise<void>): () => void {
+  let busy = false, next = 0;
+  return () => {
+    if (busy || Date.now() < next) return;
+    busy = true;
+    next = Date.now() + interval;
+    void Promise.resolve().then(run)
+      .catch(() => console.warn(`[queue] ${label} failed; it will be retried`))
+      .finally(() => { busy = false; });
+  };
+}
+
+export async function deliverReviewNotification(effect: ReviewNotification, prId: number): Promise<void> {
+  if (effect.kind !== "check") return deliverAcknowledgement(effect, prId);
+  if (effect.conclusion === "success") await concludeCheck(effect, effect.checkRunId, effect.summary);
+  else await concludeUnreviewedCheck(effect, effect.checkRunId, effect.summary);
+}
+
+async function syncStudentComments(): Promise<void> {
+  for (const project of listAllProjects()) {
+    if (project.status !== "active") continue;
+    try {
+      const installationId = await getRepoInstallationId(project.owner, project.repo);
+      const token = await getInstallationToken(installationId);
+      if (getProject(project.id)?.status === "active") await recoverStudentComments(project, installationId, token);
+    } catch {
+      console.warn(`[queue] comment reconciliation failed for project ${project.id}`);
+    }
+  }
+}
+
+const scheduleDeadlines = backgroundReviewTask("overdue checks", TICK_MS, concludeOverdue);
+const schedulePauses = backgroundReviewTask("pause notifications", TICK_MS, retryPauseNotifications);
+const scheduleNotifications = backgroundReviewTask("review notifications", TICK_MS, () => drainReviewNotifications(deliverReviewNotification));
+const scheduleInactivity = backgroundReviewTask("inactivity sweep", 86_400_000, async () => { await checkInactiveProjects(new Date()); });
+const scheduleRepositories = backgroundReviewTask("repository sync", SWEEP_MS, syncOpenPullRequests);
+const scheduleComments = backgroundReviewTask("comment reconciliation", SWEEP_MS, syncStudentComments);
+const scheduleFindings = backgroundReviewTask("findings issue sync", FINDINGS_ISSUE_SYNC_MS, syncProjectFindingsIssues);
+const scheduleBackup = backgroundReviewTask("database backup", SWEEP_MS, async () => { backupDatabase(); });
+const scheduleHeartbeat = backgroundReviewTask("heartbeat", HEARTBEAT_MS, async () => {
+  if (process.env.HEARTBEAT_URL) await sendHeartbeat(process.env.HEARTBEAT_URL);
+});
 
 async function tick(): Promise<void> {
   // A job left "running" by a crashed run would block its project until a restart.
   const stray = requeueStrayRunningJobs(inFlight);
   if (stray > 0) console.warn(`[queue] ${stray} stray running job(s) back in the queue`);
-  await concludeOverdue();
-  await retryPauseNotifications();
-  if (Date.now() - lastActivitySweep >= 86_400_000) {
-    lastActivitySweep = Date.now();
-    await checkInactiveProjects(new Date(), markProgress);
-  }
 
   const settings = queueSettings();
   const free = settings.concurrency - inFlight.size;
@@ -528,31 +574,15 @@ async function tick(): Promise<void> {
     }
   }
 
-  if (!syncingFindingsIssues && Date.now() >= nextFindingsIssueSync) {
-    syncingFindingsIssues = true;
-    void syncProjectFindingsIssues()
-      .catch(error => console.error("[findings issue] sync failed:", error))
-      .finally(() => {
-        nextFindingsIssueSync = Date.now() + FINDINGS_ISSUE_SYNC_MS;
-        syncingFindingsIssues = false;
-      });
-  }
-
-  if (Date.now() - lastSweep >= SWEEP_MS) {
-    lastSweep = Date.now();
-    try {
-      backupDatabase();
-    } catch (error) {
-      console.error("[queue] database backup failed:", error);
-    }
-    await syncOpenPullRequests();
-  }
-
-  const heartbeatUrl = process.env.HEARTBEAT_URL;
-  if (heartbeatUrl && Date.now() - lastHeartbeat >= HEARTBEAT_MS) {
-    lastHeartbeat = Date.now();
-    await sendHeartbeat(heartbeatUrl);
-  }
+  scheduleDeadlines();
+  schedulePauses();
+  scheduleNotifications();
+  scheduleInactivity();
+  scheduleRepositories();
+  scheduleComments();
+  scheduleFindings();
+  scheduleBackup();
+  scheduleHeartbeat();
 }
 
 type WorkerState = { started: boolean; busy: boolean; progressAt: number };

@@ -596,6 +596,10 @@ export function setProjectStatus(id: number, status: ProjectStatus): void {
   getDb()
     .prepare(
       `UPDATE projects SET status = @status, updated_at = datetime('now'),
+       reply_sync_from = CASE WHEN status = 'paused' AND @status = 'active'
+         THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE reply_sync_from END,
+       reply_sync_at = CASE WHEN status = 'paused' AND @status = 'active'
+         THEN strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 second') ELSE reply_sync_at END,
        pause_reason = CASE WHEN @status = 'paused' THEN 'manual' ELSE NULL END,
        paused_at = CASE WHEN @status = 'paused' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE NULL END,
        activity_at = CASE WHEN @status = 'active' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE activity_at END,
@@ -1857,6 +1861,7 @@ export function enqueueCommitJob(params: {
   payload: unknown;
   delayMs: number;
   deadlineMs: number;
+  onSupersededCheck?: (checkRunId: number) => void;
 }): { jobId: number | null; supersededCheckRunIds: number[] } {
   const db = getDb();
   db.exec("BEGIN IMMEDIATE");
@@ -1895,13 +1900,11 @@ export function enqueueCommitJob(params: {
         delay: seconds(params.delayMs),
         deadline: seconds(params.deadlineMs),
       }) as { id: number };
+    const supersededCheckRunIds = replaced.filter(r => r.checkRunId !== null && r.concluded === 0)
+      .map(r => r.checkRunId as number);
+    for (const id of supersededCheckRunIds) params.onSupersededCheck?.(id);
     db.exec("COMMIT");
-    return {
-      jobId: row.id,
-      supersededCheckRunIds: replaced
-        .filter((r) => r.checkRunId !== null && r.concluded === 0)
-        .map((r) => r.checkRunId as number),
-    };
+    return { jobId: row.id, supersededCheckRunIds };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -1929,7 +1932,11 @@ export function getJobCheckRun(jobId: number): number | null {
 }
 
 /** A PR was closed without merge: its queued commit jobs are dropped; returns open checks. */
-export function supersedeCommitJobs(prId: number): number[] {
+export function supersedeCommitJobs(prId: number, onSupersededCheck?: (checkRunId: number) => void): number[] {
+  return saveReviewResult(() => supersedeCommitJobsLocked(prId, onSupersededCheck));
+}
+
+function supersedeCommitJobsLocked(prId: number, onSupersededCheck?: (checkRunId: number) => void): number[] {
   const db = getDb();
   const ids = (
     db
@@ -1940,6 +1947,7 @@ export function supersedeCommitJobs(prId: number): number[] {
       )
       .all({ prId }) as Array<{ id: number }>
   ).map((r) => r.id);
+  for (const id of ids) onSupersededCheck?.(id);
   db.prepare(
     `UPDATE review_jobs SET status = 'superseded', updated_at = datetime('now')
      WHERE pull_request_id = @prId AND kind = 'commit' AND status = 'queued' AND publication_key IS NULL AND COALESCE(note, '') != 'check-retry'`,

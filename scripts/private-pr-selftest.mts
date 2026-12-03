@@ -16,7 +16,8 @@ delete process.env.LLM_FALLBACK_PROVIDER;
 const { POST } = await import("@/app/api/github/webhook/route");
 const store = await import("@/lib/curator/store");
 const { getDb } = await import("@/lib/db");
-const { recoverMergedPullRequests, runJob } = await import("@/lib/curator/worker");
+const { recoverMergedPullRequests, runJob, deliverReviewNotification } = await import("@/lib/curator/worker");
+const { drainReviewNotifications } = await import("@/lib/curator/notification-outbox");
 const { executeCommentJob, startCommitReview } = await import("@/lib/curator/review");
 const { checkRepositorySetup, rulesetJson } = await import("@/lib/github/setup");
 
@@ -172,8 +173,10 @@ try {
   await webhook("closed", pull(2, false));
   assert.equal(store.listDueJobs(10).length, 0);
   await webhook("opened", { ...pull(3, false), state: "open" });
+  await drainReviewNotifications(deliverReviewNotification);
   assert.equal(comments.filter((comment) => comment.includes("ai-curator-once:pr-3")).length, 1);
   await webhook("opened", { ...pull(3, false), state: "open" });
+  await drainReviewNotifications(deliverReviewNotification);
   assert.equal(comments.filter((comment) => comment.includes("ai-curator-once:pr-3")).length, 1);
   await webhook("synchronize", { ...pull(3, false), state: "open", head: { sha: "second", ref: "work" } });
   await webhook("closed", { ...pull(3), head: { sha: "second", ref: "work" } });
@@ -196,6 +199,7 @@ try {
   const early = await runNext();
   await studentComment(5, 501);
   await studentComment(5, 501);
+  await drainReviewNotifications(deliverReviewNotification);
   assert.equal(comments.filter((comment) => comment.includes("ai-curator-once:reply-501")).length, 1);
   const beforeMerge = comments.length;
   await webhook("closed", pull(5));
@@ -209,6 +213,7 @@ try {
   const publicProject = store.createProjectManual("org", "public");
   const publicPr = { ...pull(10, false), state: "open", base: { ref: "main", repo: publicRepo } };
   await webhook("opened", publicPr, publicRepo);
+  await drainReviewNotifications(deliverReviewNotification);
   assert.equal(comments.filter((comment) => comment.includes("/public/issues/10/comments") && comment.includes("ai-curator-once:pr-10")).length, 1);
   await webhook("closed", { ...publicPr, state: "closed", merged: true }, publicRepo);
   db.prepare("UPDATE review_jobs SET run_after = datetime('now') WHERE status = 'queued'").run();

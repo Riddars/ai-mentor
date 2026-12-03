@@ -153,6 +153,19 @@ CREATE TABLE IF NOT EXISTS review_jobs (
   updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS review_jobs_status ON review_jobs (status, run_after);
+CREATE TABLE IF NOT EXISTS review_notifications (
+  id              INTEGER PRIMARY KEY,
+  pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,
+  effect_key      TEXT NOT NULL,
+  payload         TEXT NOT NULL,
+  run_after       INTEGER NOT NULL DEFAULT (unixepoch()),
+  lease_until     INTEGER NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  sent_at         INTEGER,
+  UNIQUE(pull_request_id, effect_key)
+);
+CREATE INDEX IF NOT EXISTS review_notifications_due
+  ON review_notifications(run_after, id) WHERE sent_at IS NULL;
 `;
 
 let cached: DatabaseSync | null = null;
@@ -471,6 +484,19 @@ function migrate(db: DatabaseSync): void {
       WHERE id IN (SELECT id FROM requests WHERE typeof(reason)='text' AND length(trim(reason)) BETWEEN 1 AND 500);
       PRAGMA user_version = 26;
       COMMIT;`);
+  }
+  if (version < 27) {
+    db.exec("SAVEPOINT reply_backfill_v27");
+    try {
+      addColumns(db, "projects", { reply_sync_from: "TEXT", reply_sync_at: "TEXT" });
+      db.exec(`UPDATE projects
+        SET reply_sync_from = COALESCE(reply_sync_from, strftime('%Y-%m-%dT%H:%M:%SZ', MAX(datetime(created_at), datetime('now', '-10 minutes')))),
+            reply_sync_at = COALESCE(reply_sync_at, strftime('%Y-%m-%dT%H:%M:%SZ', MAX(datetime(created_at), datetime('now', '-10 minutes')), '-1 second'));
+        PRAGMA user_version=27; RELEASE reply_backfill_v27;`);
+    } catch (error) {
+      db.exec("ROLLBACK TO reply_backfill_v27; RELEASE reply_backfill_v27");
+      throw error;
+    }
   }
 
 }
