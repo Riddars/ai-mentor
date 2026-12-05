@@ -1956,39 +1956,6 @@ function supersedeCommitJobsLocked(prId: number, onSupersededCheck?: (checkRunId
 }
 
 /**
- * Save a student reply and queue its reconciliation in one transaction, so a reply is
- * never stored without its job. False when the comment was already saved.
- */
-export function saveReplyAndEnqueue(params: {
-  prId: number;
-  commentId: number;
-  login: string | null;
-  body: string;
-  payload: unknown;
-}): boolean {
-  const db = getDb();
-  db.exec("BEGIN");
-  try {
-    const isNew = saveStudentResponse(params);
-    if (isNew) enqueueCommentJob({ prId: params.prId, payload: params.payload });
-    db.exec("COMMIT");
-    return isNew;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-export function enqueueCommentJob(params: { prId: number; payload: unknown }): void {
-  getDb()
-    .prepare(
-      `INSERT INTO review_jobs (pull_request_id, kind, payload)
-       VALUES (@prId, 'comment', @payload)`,
-    )
-    .run({ prId: params.prId, payload: JSON.stringify(params.payload) });
-}
-
-/**
  * A commit job for this PR and head exists: queued or running (`activeOnly`), or in any
  * state but replaced — then a failed head is not retried on its own.
  */
@@ -2023,6 +1990,19 @@ export function bringCommitJobForward(prId: number): boolean {
     )
     .run({ prId });
   return res.changes > 0;
+}
+
+/** Retire pending work left by the old PR discussion reviewer, preserving its history. */
+export function retireLegacyCommentWork(): { jobs: number; notifications: number } {
+  const db = getDb();
+  return saveReviewResult(() => {
+    const jobs = db.prepare(`UPDATE review_jobs SET status='superseded', last_error='PR comment reviews disabled',
+      updated_at=datetime('now') WHERE kind='comment' AND status IN ${ACTIVE_JOB}`).run().changes;
+    // sent_at already means terminal/consumed in this outbox (also used for suppressed ACKs).
+    const notifications = db.prepare(`UPDATE review_notifications SET sent_at=unixepoch(), lease_until=0
+      WHERE sent_at IS NULL AND effect_key GLOB 'comment:*'`).run().changes;
+    return { jobs: Number(jobs), notifications: Number(notifications) };
+  });
 }
 
 /** After a restart nothing is running: interrupted jobs go back to the queue. */

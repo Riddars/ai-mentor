@@ -6,9 +6,8 @@ import { getConfig } from "@/lib/config";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken, getRepoInstallationId } from "@/lib/github/auth";
 import { isProjectMember } from "@/lib/github/members";
-import { acknowledgePullRequest, acknowledgeStudentComment, deliverAcknowledgement } from "@/lib/curator/acknowledgements";
+import { acknowledgePullRequest, deliverAcknowledgement } from "@/lib/curator/acknowledgements";
 import { drainReviewNotifications, enqueueReviewNotification, type ReviewNotification } from "./notification-outbox";
-import { recoverStudentComments } from "./reply-backfill";
 import { memoryGap } from "@/lib/curator/memory";
 import { recordJobEvent } from "@/lib/curator/diagnostics";
 import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal, pipelineDailyLiability, parkPipelineBudget, resumeBudgetWait, countTechnicalPipelineFailure, waitPipelineJob, wakeChangedPipelineJobs, wakeAffordablePipelineBudgetJobs } from "./pipeline-job";
@@ -20,14 +19,12 @@ import {
   concludeCheck,
   concludeUnreviewedCheck,
   CheckUpdateError,
-  executeCommentJob,
   executeCommitJob,
   handlePullRequestClosed,
   queueSettings,
   reportReviewFailure,
   StaleReviewError,
   startCommitReview,
-  type CommentReviewParams,
   type ReviewParams,
 } from "@/lib/curator/review";
 import {
@@ -50,6 +47,7 @@ import {
   recentAnalysesOfProject,
   recentTokens,
   requeueRunningJobs,
+  retireLegacyCommentWork,
   requeueStrayRunningJobs,
   rescheduleJob,
   stagedJobPublication,
@@ -75,7 +73,6 @@ export interface OverviewJobResult {
 
 export interface WorkerDeps {
   runCommit(job: ReviewJob, options?: { cacheOnly: boolean }): Promise<void>;
-  runComment(job: ReviewJob): Promise<void>;
   runAudit?(job: ReviewJob, options?: { cacheOnly: boolean }): Promise<void | OverviewJobResult>;
   runOverview(job: ReviewJob, options?: { cacheOnly: boolean }): Promise<void | OverviewJobResult>;
   concludeUnreviewed(job: ReviewJob, summary: string): Promise<boolean | void>;
@@ -89,11 +86,6 @@ const realDeps: WorkerDeps = {
     void acknowledgePullRequest(params).catch(() => console.warn(`[notifications] failed to queue ACK for job ${job.id}`));
     await executeCommitJob(params, job.prId, job.id, job.attempts, options?.cacheOnly);
   },
-  runComment: async (job) => {
-    const params = job.payload as CommentReviewParams;
-    void acknowledgeStudentComment(params).catch(() => console.warn(`[notifications] failed to queue ACK for job ${job.id}`));
-    await executeCommentJob(params, job.id);
-  },
   runAudit: (job, options) => executeProjectAuditJob(job, options?.cacheOnly),
   runOverview: (job, options) => executeOverviewJob(job, options?.cacheOnly),
   concludeUnreviewed: (job, summary) =>
@@ -106,7 +98,7 @@ const realDeps: WorkerDeps = {
   },
   // A failed overview is already recorded with what it spent; it has no PR to report to.
   reportFailure: async (job) => {
-    if (job.kind === "commit" || job.kind === "comment") await reportReviewFailure(job.payload as ReviewParams, job.prId, job.kind, job.id);
+    if (job.kind === "commit") await reportReviewFailure(job.payload as ReviewParams, job.prId, job.kind, job.id);
   },
 };
 
@@ -159,6 +151,11 @@ async function concludeIfOpen(job: ReviewJob, summary: string, deps: WorkerDeps)
  * Budgets are checked before a run, so one run may overshoot by its own budget at most.
  */
 export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promise<void> {
+  // A stale caller may still have a pre-upgrade job, including a staged answer.
+  if (job.kind === "comment") {
+    finishJob(job.id, "superseded", "PR comment reviews disabled");
+    return;
+  }
   const settings = queueSettings();
   const finishCompleted = () => finishJob(job.id, "done", stagedJobPublication(job.id)?.outcome === "partial" ? "limited" : undefined);
   const finishOverview = (result: void | OverviewJobResult) => {
@@ -210,7 +207,6 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
         finishOverview(await deps.runOverview(job));
         return;
       }
-      else if (job.kind === "comment") await deps.runComment(job);
       else throw new Error("Audit cannot have a GitHub publication");
       finishCompleted();
     } catch (error) {
@@ -289,7 +285,6 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
       finishOverview(await (deps.runAudit ?? realDeps.runAudit!)(job, { cacheOnly }));
       return;
     }
-    else if (job.kind === "comment") await deps.runComment(job);
     else throw new Error("Unknown job kind");
     finishCompleted();
   } catch (error) {
@@ -318,10 +313,6 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
       return;
     }
     if (error instanceof StaleReviewError) {
-      if (job.kind === "comment") {
-        rescheduleJob(job.id, { delayMs: 0 }, "PR changed; retry reply on current head");
-        return;
-      }
       try {
         await startCommitReview(job.payload as ReviewParams, "restart");
       } catch {
@@ -526,25 +517,11 @@ export async function deliverReviewNotification(effect: ReviewNotification, prId
   else await concludeUnreviewedCheck(effect, effect.checkRunId, effect.summary);
 }
 
-async function syncStudentComments(): Promise<void> {
-  for (const project of listAllProjects()) {
-    if (project.status !== "active") continue;
-    try {
-      const installationId = await getRepoInstallationId(project.owner, project.repo);
-      const token = await getInstallationToken(installationId);
-      if (getProject(project.id)?.status === "active") await recoverStudentComments(project, installationId, token);
-    } catch {
-      console.warn(`[queue] comment reconciliation failed for project ${project.id}`);
-    }
-  }
-}
-
 const scheduleDeadlines = backgroundReviewTask("overdue checks", TICK_MS, concludeOverdue);
 const schedulePauses = backgroundReviewTask("pause notifications", TICK_MS, retryPauseNotifications);
 const scheduleNotifications = backgroundReviewTask("review notifications", TICK_MS, () => drainReviewNotifications(deliverReviewNotification));
 const scheduleInactivity = backgroundReviewTask("inactivity sweep", 86_400_000, async () => { await checkInactiveProjects(new Date()); });
 const scheduleRepositories = backgroundReviewTask("repository sync", SWEEP_MS, syncOpenPullRequests);
-const scheduleComments = backgroundReviewTask("comment reconciliation", SWEEP_MS, syncStudentComments);
 const scheduleFindings = backgroundReviewTask("findings issue sync", FINDINGS_ISSUE_SYNC_MS, syncProjectFindingsIssues);
 const scheduleBackup = backgroundReviewTask("database backup", SWEEP_MS, async () => { backupDatabase(); });
 const scheduleHeartbeat = backgroundReviewTask("heartbeat", HEARTBEAT_MS, async () => {
@@ -579,7 +556,6 @@ async function tick(): Promise<void> {
   scheduleNotifications();
   scheduleInactivity();
   scheduleRepositories();
-  scheduleComments();
   scheduleFindings();
   scheduleBackup();
   scheduleHeartbeat();
@@ -615,6 +591,9 @@ export function startWorker(): void {
     return;
   }
   if (reviewer !== "llm") return;
+  // Before recovery or notification delivery: never replay discontinued comment work.
+  const retired = retireLegacyCommentWork();
+  if (retired.jobs || retired.notifications) console.log(`[queue] retired ${retired.jobs} legacy comment job(s) and ${retired.notifications} acknowledgement(s)`);
   const requeued = requeueRunningJobs();
   if (requeued > 0) console.log(`[queue] ${requeued} interrupted job(s) back in the queue`);
   void removeStaleAgentDirs();

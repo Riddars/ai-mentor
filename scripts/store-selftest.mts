@@ -321,9 +321,6 @@ await runJob(job!, {
   runCommit: async () => {
     ran = true;
   },
-  runComment: async () => {
-    ran = true;
-  },
   runOverview: async () => {
     ran = true;
   },
@@ -349,7 +346,6 @@ await runJob(again!, {
   runCommit: async () => {
     ran = true;
   },
-  runComment: async () => {},
   runOverview: async () => {},
   concludeUnreviewed: async () => {},
   concludePublished: async () => {},
@@ -371,7 +367,6 @@ let repeatedModel = false;
 let sentNeutral = false;
 const publishedDeps = {
   runCommit: async () => { repeatedModel = true; },
-  runComment: async () => {},
   runOverview: async () => {},
   concludeUnreviewed: async () => { sentNeutral = true; },
   concludePublished: async () => {
@@ -412,7 +407,6 @@ const runOverviewOnce = async (reason: string) => {
   let ranOverview = false;
   await runJob(overview!, {
     runCommit: async () => {},
-    runComment: async () => {},
     runOverview: async () => {
       ranOverview = true;
     },
