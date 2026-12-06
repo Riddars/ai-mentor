@@ -7,8 +7,6 @@ import { recentTokens } from "./store";
 import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
 import { dailyTokenLimits } from "./token-limits";
 
-// Legacy PR inputs and model checkpoints can contain human discussion. Keep them out of resumed reviews.
-export const PR_INPUT_POLICY = "without-pr-comments-v1";
 export const CONTEXT_PIPELINE_VERSION = "context-v3.9";
 export function pipelineConfigurationFingerprint(): string {
   const settings = ["LLM_PROVIDER", "LLM_MODEL", "AGENT_MODEL", "LLM_FALLBACK_PROVIDER", "LLM_FALLBACK_MODEL",
@@ -23,7 +21,6 @@ export interface PipelineJobState {
   budget?: ExecutionBudgetSnapshot;
   revisions?: { base: string; mergeBase: string; head: string };
   input?: unknown;
-  inputPolicy?: string;
   quality?: "complete" | "limited" | "not_reviewed";
   recovery?: "retryable" | "blocked" | "terminal";
   delivery?: "pending" | "delivered" | "not_applicable";
@@ -117,9 +114,7 @@ export function waitPipelineJob(jobId: number, wait: PipelineWaitError, delayMs:
     .run(wait.recovery === "blocked" ? "pipeline-blocked" : null, wait.message, `+${Math.max(1, Math.ceil(delayMs / 1000))} seconds`, jobId);
 }
 export function hasSavedPipelineFinal(jobId: number): boolean {
-  return !!getDb().prepare(`SELECT 1 FROM context_pipeline_parts WHERE job_id=?
-    AND (part_id IN ('final','audit-final') OR (part_id='pr-final' AND scope GLOB ?)) LIMIT 1`)
-    .get(jobId, `pr:${jobId}:${PR_INPUT_POLICY}:*`);
+  return !!getDb().prepare("SELECT 1 FROM context_pipeline_parts WHERE job_id=? AND part_id IN ('pr-final','final','audit-final') LIMIT 1").get(jobId);
 }
 
 /** Admission liability, separate from billed UI usage: in-flight/unknown and unrecorded usage. */

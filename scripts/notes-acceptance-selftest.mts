@@ -33,7 +33,7 @@ try {
     addProjectNotes(project, edited, { actor: "supervisor", strict: true });
     assert.equal(getProjectNotes(project)?.body, edited);
     const prompt = buildReviewPrompt({ prNumber: 1, prior: [], dismissed: [], notes: edited, notesByPerson: true,
-      research: null, plan: null, prBody: "fixture", changes: "fixture" });
+      research: null, plan: null, prBody: "fixture", replies: [], changes: "fixture" });
     assert.ok(prompt.includes(edited), "PR receives the complete map, including supervisor edit");
     assert.throws(() => addProjectNotes(project, "x".repeat(NOTES_MAX_CHARS + 1), { strict: true }), /storage allowance/);
     assert.equal(getProjectNotes(project)?.body, edited, "oversized write cannot silently change good notes");

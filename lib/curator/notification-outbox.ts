@@ -3,11 +3,12 @@ import { getDb } from "@/lib/db";
 type Destination = { owner: string; repo: string; installationId: number; prNumber: number };
 export type ReviewNotification = Destination & (
   | { kind: "ack-pr" }
+  | { kind: "ack-comment"; commentId: number }
   | { kind: "check"; checkRunId: number; conclusion: "neutral" | "success"; summary: string }
 );
 
 export function enqueueReviewNotification(prId: number, effect: ReviewNotification): void {
-  const key = effect.kind === "check" ? `check:${effect.checkRunId}` : "pr";
+  const key = effect.kind === "check" ? `check:${effect.checkRunId}` : effect.kind === "ack-comment" ? `comment:${effect.commentId}` : "pr";
   getDb().prepare(`INSERT INTO review_notifications(pull_request_id, effect_key, payload)
     VALUES (?, ?, ?) ON CONFLICT(pull_request_id, effect_key) DO NOTHING`).run(prId, key, JSON.stringify(effect));
 }
@@ -27,8 +28,8 @@ export async function drainReviewNotifications(deliver: (effect: ReviewNotificat
     const row = claim.get() as Claimed | undefined;
     if (!row) return;
     try {
-      const effect = JSON.parse(row.payload) as ReviewNotification | { kind: "ack-comment" };
-      if (effect.kind !== "ack-comment") await deliver(effect, row.prId);
+      const effect = JSON.parse(row.payload) as ReviewNotification;
+      await deliver(effect, row.prId);
       finish.run(row.id, row.lease);
     } catch {
       later.run(Math.min(3600, 60 * 2 ** Math.min(6, row.attempts - 1)), row.id, row.lease);

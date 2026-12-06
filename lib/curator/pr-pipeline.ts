@@ -12,7 +12,7 @@ import { contextReplacements } from "./context-replacements";
 import { repairSchema } from "./schema-repair";
 import { verifyPrNode } from "./pr-verification";
 import { buildPriorGroups, checkPriorGroups } from "./pr-prior";
-import type { DismissedFinding, PriorFinding, ReconciledFinding, ReconcileResult } from "./store";
+import type { DismissedFinding, PriorFinding, ReconciledFinding, ReconcileResult, StudentResponse } from "./store";
 import type { ChangedLines } from "./scope";
 
 interface Candidate { finding: ReconciledFinding; sourceIds: string[]; rootCause: string }
@@ -35,6 +35,7 @@ export interface PrPipelineOptions {
   capabilityKey?: string;
   prior?: PriorFinding[];
   dismissed?: DismissedFinding[];
+  responses?: StudentResponse[];
 }
 export interface PrPipelineResult {
   quality: "complete" | "limited";
@@ -91,7 +92,7 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
   const revision = JSON.stringify([repository.base, repository.mergeBase, repository.head]);
   const finalKey = hashText(JSON.stringify(["pr-final-v3.4", revision, repository.sources.map(s => [s.id, s.viewHash]), options.context,
     options.primary.provider, options.primary.model.id, options.primary.contextTokens, options.fallback?.provider,
-    options.fallback?.model.id, options.fallback?.contextTokens, outputTokens, options.prior, options.dismissed,
+    options.fallback?.model.id, options.fallback?.contextTokens, outputTokens, options.prior, options.dismissed, options.responses,
     prContextPrompt(false), prContextPrompt(true), prContextVerifyPrompt()]));
   const finished = store.load("pr-final", finalKey);
   if (finished) {

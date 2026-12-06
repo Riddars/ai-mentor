@@ -14,12 +14,11 @@ delete process.env.GITHUB_APP_PRIVATE_KEY_PATH;
 
 const { getDb } = await import("@/lib/db");
 const store = await import("@/lib/curator/store");
-const { acknowledgePullRequest } = await import("@/lib/curator/acknowledgements");
+const { acknowledgePullRequest, acknowledgeStudentComment } = await import("@/lib/curator/acknowledgements");
 const { drainReviewNotifications } = await import("@/lib/curator/notification-outbox");
 const { startCommitReview } = await import("@/lib/curator/review");
 const { backgroundReviewTask, runJob, deliverReviewNotification } = await import("@/lib/curator/worker");
-const db = getDb();
-store.createProjectManual("org", "repo");
+const db = getDb(), project = store.createProjectManual("org", "repo");
 const dest = { owner: "org", repo: "repo", prNumber: 1, installationId: 1 };
 let failCreate = false, failCheck = true, lostPost = true, closeCalls = 0, ackPulls = 0;
 const posted = new Map<string, string[]>();
@@ -94,14 +93,16 @@ try {
   assert.equal(pending("pr"), 0);
   assert.equal(ackPulls, 1, "no late 'we started' ACK after review publication");
 
-  // Ordinary PR acknowledgements still deduplicate after a successful POST loses its response.
-  const second = { ...dest, prNumber: 2 };
-  await acknowledgePullRequest(second);
+  const comment = { ...dest, prNumber: 2, commentId: 205 };
+  const commentPr = store.upsertPullRequest(project, 2, { state: "open" });
+  store.enqueueCommentJob({ prId: commentPr, payload: { ...comment, commentId: 204 } });
+  db.prepare("UPDATE review_jobs SET status='done' WHERE pull_request_id=? AND kind='comment'").run(commentPr);
+  await acknowledgeStudentComment(comment);
   await drain();
-  assert.equal(pending("pr"), 1);
+  assert.equal(pending("comment:205"), 1, "same PR's earlier answer does not suppress a new comment ACK");
   due(); await drain();
-  assert.equal(pending("pr"), 0);
-  assert.equal(posted.get("/repos/org/repo/issues/2/comments")?.length, 1, "lost PR ACK deduped by its GitHub marker");
+  assert.equal(pending("comment:205"), 0);
+  assert.equal(posted.get("/repos/org/repo/issues/2/comments")?.length, 1, "lost ACK response is deduped by its GitHub marker");
 
   let release!: () => void, sweepCalls = 0, independentCalls = 0;
   const wait = new Promise<void>(resolve => { release = resolve; });

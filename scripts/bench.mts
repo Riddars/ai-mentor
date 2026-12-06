@@ -22,7 +22,7 @@ import { listRepoFiles, relatedFiles, repoMap } from "@/lib/agent/workspace";
 import { buildReviewPrompt, formatChanges, selectPriorFindings, type PrFile } from "@/lib/curator/context";
 import { parseModelJson } from "@/lib/curator/review";
 import { agentRules, reviewPrompt } from "@/lib/curator/prompts";
-import type { PriorFinding, ReconciledFinding } from "@/lib/curator/store";
+import type { PriorFinding, ReconciledFinding, StudentResponse } from "@/lib/curator/store";
 import { verifyFindings } from "@/lib/curator/verify";
 import { chat, openAICompatibleEndpoint, type ChatMessage } from "@/lib/llm/chat";
 
@@ -41,6 +41,7 @@ interface CaseSpec {
   pr_number?: number;
   notes: string;
   open_findings?: PriorFinding[];
+  student_replies?: StudentResponse[];
   expected: ExpectedFinding[];
   expected_decisions?: Array<{ prior_id: number; status: string[] }>;
   /** Real side defects of the case: reporting them is not an extra finding. */
@@ -117,6 +118,7 @@ async function buildCase(benchDir: string, id: string): Promise<BuiltCase> {
     research: readOrNull(join(root, "RESEARCH.md")),
     plan: readOrNull(join(root, "PLAN.md")),
     prBody: readFileSync(join(caseDir, "pr.md"), "utf8"),
+    replies: spec.student_replies ?? [],
     changes: changes.text,
   });
   return { id, spec, root, files, prompt };

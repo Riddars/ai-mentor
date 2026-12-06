@@ -10,22 +10,27 @@ import {
   getPullRequest,
   loadDismissedFindings,
   loadOpenFindings,
+  loadStudentResponses,
   type AnalysisMaterials,
   type DismissedFinding,
   type PriorFinding,
+  type StudentResponse,
 } from "@/lib/curator/store";
 import type { ReviewParams } from "@/lib/curator/review";
 import type { ReviewRepository } from "./pr-full-diff";
 
 // What the model is given for one review: the open and dismissed findings of the project, the
-// notes about it, the project documents, the PR description and the PR
-// diff — each block within its own size limit, so one huge file cannot crowd out
+// notes about it, the project documents, the PR description, the student's replies and the PR
+// diff — each block within its own size limit, so one huge file or comment cannot crowd out
 // the rest or overflow the model's context window.
 
 const LIMITS = {
   /** RESEARCH.md and PLAN.md, each. */
   document: 20_000,
   prDescription: 5_000,
+  /** One student reply, and all replies together (the newest are kept). */
+  reply: 2_000,
+  replies: 10_000,
   /** Open findings of the project passed for reconciliation. */
   priorFindings: 50,
   /** Dismissed findings passed so they are not raised again. */
@@ -183,6 +188,19 @@ export function selectPriorFindings(prior: PriorFinding[], prNumber: number): Pr
     .slice(0, LIMITS.priorFindings);
 }
 
+/** The newest replies that fit, each cut to its limit, in chronological order. */
+export function selectReplies(responses: StudentResponse[]): StudentResponse[] {
+  const kept: StudentResponse[] = [];
+  let total = 0;
+  for (const r of [...responses].reverse()) {
+    const body = cut((r.body ?? "").trim(), LIMITS.reply, "ответ");
+    if (total + body.length > LIMITS.replies) break;
+    total += body.length;
+    kept.unshift({ ...r, body });
+  }
+  return kept;
+}
+
 /** Dismissed findings citing the changed files first, then the newest. */
 export function selectDismissedFindings(
   dismissed: DismissedFinding[],
@@ -238,6 +256,13 @@ export function notesText(notes: string | null, byPerson = false): string {
   );
 }
 
+function repliesText(replies: StudentResponse[]): string {
+  if (replies.length === 0) return "Ответов студента в этом pull request нет.";
+  return replies
+    .map((r) => `- ${r.login ?? "студент"}: ${r.body ?? ""}`)
+    .join("\n");
+}
+
 function documentBlock(name: string, text: string | null): string {
   return text === null
     ? `${name}: в репозитории не найден.`
@@ -254,6 +279,7 @@ export interface PromptParts {
   research: string | null;
   plan: string | null;
   prBody: string | null;
+  replies: StudentResponse[];
   changes: string;
 }
 
@@ -268,6 +294,7 @@ export function buildReviewPrompt(parts: PromptParts): string {
     `${documentBlock("План работ (PLAN.md)", parts.plan)}\n\n` +
     `Описание pull request #${parts.prNumber}:\n` +
     `${parts.prBody?.trim() ? cut(parts.prBody.trim(), LIMITS.prDescription, "описание") : "(пусто)"}\n\n` +
+    `Ответы студента в этом pull request:\n${repliesText(parts.replies)}\n\n` +
     `Изменения в pull request #${parts.prNumber}:\n\n${parts.changes}\n` +
     "=== КОНЕЦ МАТЕРИАЛОВ СТУДЕНТА ==="
   );
@@ -289,6 +316,7 @@ export async function collectReviewContext(
   const dismissed = selectDismissedFindings(loadDismissedFindings(prId), changedFiles);
   const projectId = getPullRequest(prId)?.projectId;
   const notes = projectId === undefined ? null : getProjectNotes(projectId);
+  const replies = selectReplies(loadStudentResponses(prId));
   const changes = await formatChanges(files, pr.changedFiles, (path) => fetchFileText(params, path));
 
   const prompt = buildReviewPrompt({
@@ -300,6 +328,7 @@ export async function collectReviewContext(
     research,
     plan,
     prBody: pr.body,
+    replies,
     changes: changes.text,
   });
 
@@ -318,7 +347,7 @@ export async function collectReviewContext(
       priorFindings: prior.length,
       dismissedFindings: dismissed.length,
       notes: notes !== null,
-      studentResponses: 0,
+      studentResponses: replies.length,
     },
   };
 }
@@ -331,17 +360,17 @@ export async function collectFullReviewContext(params: ReviewParams, prId: numbe
     try { return new TextDecoder("utf-8", { fatal: true }).decode(file.bytes); } catch { return null; }
   };
   const research = await document("RESEARCH.md"), plan = await document("PLAN.md"), pr = await fetchPullRequest(params);
-  const prior = loadOpenFindings(prId), dismissed = loadDismissedFindings(prId);
+  const prior = loadOpenFindings(prId), dismissed = loadDismissedFindings(prId), responses = loadStudentResponses(prId);
   const files = repository.changes.map(c => c.newPath);
   const notes = getProjectNotes(getPullRequest(prId)!.projectId);
-  const shownPrior = selectPriorFindings(prior, params.prNumber), shownDismissed = selectDismissedFindings(dismissed, new Set(files));
+  const shownPrior = selectPriorFindings(prior, params.prNumber), shownDismissed = selectDismissedFindings(dismissed, new Set(files)), replies = selectReplies(responses);
   const prompt = buildReviewPrompt({ prNumber: params.prNumber, prior: shownPrior, dismissed: shownDismissed,
-    notes: notes?.body ?? null, notesByPerson: notes?.actor != null, research, plan, prBody: pr.body,
+    notes: notes?.body ?? null, notesByPerson: notes?.actor != null, research, plan, prBody: pr.body, replies,
     changes: "Полный diff или назначенная часть будет добавлена отдельно; отсутствие patch здесь не означает отсутствия изменений." }) +
-    `\nСправочный список прежних замечаний: ${shownPrior.length}/${prior.length}; снятых: ${shownDismissed.length}/${dismissed.length}. ` +
+    `\nСправочный список прежних замечаний: ${shownPrior.length}/${prior.length}; снятых: ${shownDismissed.length}/${dismissed.length}; ответов: ${replies.length}/${responses.length}. ` +
     "Полная отдельная сверка прежних замечаний выполняется программой. Не дублируй известные замечания новыми.";
   const materials: AnalysisMaterials = { files, omitted: repository.sources.filter(s => s.omittedReason).map(s => s.path), unlisted: 0,
     researchDoc: research !== null, planDoc: plan !== null, truncated: repository.sources.some(s => !!s.omittedReason),
-    priorFindings: prior.length, dismissedFindings: dismissed.length, notes: notes !== null, studentResponses: 0 };
-  return { prompt, materials, prior, dismissed };
+    priorFindings: prior.length, dismissedFindings: dismissed.length, notes: notes !== null, studentResponses: responses.length };
+  return { prompt, materials, prior, dismissed, responses };
 }

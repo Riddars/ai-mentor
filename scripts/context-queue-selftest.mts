@@ -16,13 +16,10 @@ Object.assign(process.env, { DATABASE_PATH: join(directory, "test.db"), REVIEW_M
 delete process.env.GITHUB_APP_PRIVATE_KEY_PATH; delete process.env.LLM_FALLBACK_PROVIDER;
 const { getDb } = await import("@/lib/db");
 const store = await import("@/lib/curator/store");
-const { collectReviewContext } = await import("@/lib/curator/context");
-const { sqlitePipelineStore } = await import("@/lib/curator/pipeline-store");
-const { hashText } = await import("@/lib/curator/context-parts");
 const { runContextReview } = await import("@/lib/curator/context-review");
 const { runJob } = await import("@/lib/curator/worker");
 const { executeCommitJob } = await import("@/lib/curator/review");
-const { durablePipelineBudget, hasSavedPipelineFinal, loadPipelineJob, patchPipelineJob, wakeChangedPipelineJobs, pipelineDailyLiability } = await import("@/lib/curator/pipeline-job");
+const { durablePipelineBudget, loadPipelineJob, patchPipelineJob, wakeChangedPipelineJobs, pipelineDailyLiability } = await import("@/lib/curator/pipeline-job");
 const project = store.createProjectManual("org", "repo"), head = "b".repeat(40), base = "a".repeat(40);
 const change: DiffChange = { oldMode: "100644", newMode: "100644", oldBlob: "c".repeat(40), newBlob: "d".repeat(40), oldPath: "code.ts", newPath: "code.ts", status: "M" };
 const repository: ReviewRepository = { base, mergeBase: base, head, changes: [change],
@@ -30,10 +27,8 @@ const repository: ReviewRepository = { base, mergeBase: base, head, changes: [ch
 const comments = new Map<string, string>();
 let modelCalls = 0, limited = false, refresh = false, failPost = false, liveBase = base, httpRejection = 0, candidate = false, liveMerged = false;
 const faux = fauxProvider(), models = createModels(); models.setProvider(faux.provider);
-const privateReply = "SENTINEL_human_discussion_not_review_material";
 let activeJob = 0;
-faux.setResponses(Array.from({ length: 30 }, () => context => {
-  assert.ok(!JSON.stringify(context.messages).includes(privateReply), "model must not see PR discussion");
+faux.setResponses(Array.from({ length: 30 }, () => () => {
   modelCalls++;
   assert.ok(loadPipelineJob(activeJob).budget?.calls.some(c => c.status === "started"), "request start is durable before provider execution");
   return fauxAssistantMessage(fauxText(JSON.stringify({ summary: "Reviewed", changes: "Changed return value", unresolved: limited ? ["cannot verify fixture"] : [], refresh_overview: refresh ? "Changed public contract" : null,
@@ -45,8 +40,6 @@ globalThis.fetch = async (input, init) => {
   if (path.endsWith("/chat/completions") && httpRejection) return Response.json({ error: { code: httpRejection === 400 ? "context_length_exceeded" : "rate_limit", message: "fixture rejection" } }, { status: httpRejection });
   if (path.endsWith("/access_tokens")) return Response.json({ token: "fixture", expires_at: "2099-01-01T00:00:00Z" });
   if (/\/pulls\/\d+$/.test(path)) return Response.json({ head: { sha: head }, base: { sha: liveBase }, body: "fixture", changed_files: 1, merged: liveMerged, state: liveMerged ? "closed" : "open" });
-  if (path.endsWith("/pulls/20/files")) return Response.json([]);
-  if (path.includes("/contents/")) return new Response(null, { status: 404 });
   if (path.endsWith("/comments") && init?.method === "POST") {
     const body = JSON.parse(String(init.body)).body as string;
     comments.set(path, body);
@@ -73,38 +66,13 @@ function worker(fixture: ReturnType<typeof job>, maxTokens = 950000, selectedRep
       stage: report => store.stageJobPublication(queued.id, report.analysisId, `review-${queued.id}`, report.comment),
     }, { targets: { ...targets, maxTokens }, withRepository: async (_params, consume) => consume(selectedRepository), ask });
     await executeCommitJob(fixture.params, fixture.prId, queued.id, 0, options?.cacheOnly);
-  }, runOverview: async () => {}, concludeUnreviewed: async () => {}, concludePublished: async () => {}, reportFailure: async () => {} };
+  }, runComment: async () => {}, runOverview: async () => {}, concludeUnreviewed: async () => {}, concludePublished: async () => {}, reportFailure: async () => {} };
 }
 function queued(id: number) {
   getDb().prepare("UPDATE review_jobs SET status='queued', run_after=datetime('now') WHERE id=?").run(id);
   return store.listDueJobs(100).find(j => j.id === id)!;
 }
 try {
-  // Incoming history survives the rollout, but is no longer an input to diff, agent or context reviews.
-  const legacy = job(20);
-  store.saveStudentResponse({ prId: legacy.prId, login: "student", commentId: 20, body: privateReply });
-  const historical = store.loadStudentResponses(legacy.prId);
-  const oldDiff = await collectReviewContext(legacy.params, legacy.prId);
-  assert.equal(oldDiff.materials.studentResponses, 0);
-  assert.ok(!oldDiff.prompt.includes(privateReply));
-
-  // Simulate an interrupted pre-upgrade review at exactly the same revisions, including an old final.
-  const revisions = { base, mergeBase: base, head };
-  patchPipelineJob(legacy.jobId, { revisions, input: { prompt: privateReply, responses: historical,
-    prior: [], dismissed: [], materials: oldDiff.materials } });
-  sqlitePipelineStore(`pr:${legacy.jobId}:` + hashText(JSON.stringify(revisions)), legacy.jobId).save("pr-final", "old-hash",
-    { content: privateReply, provider: "internal", model: "fixture", usage: { input: 0, output: 0 } });
-  assert.equal(hasSavedPipelineFinal(legacy.jobId), false, "legacy final is not eligible for cache-only publication");
-  activeJob = legacy.jobId;
-  await assert.rejects(runContextReview(legacy.params, legacy.prId, legacy.jobId, { cacheOnly: true },
-    { targets, withRepository: async (_params, consume) => consume(repository) }), { reason: "daily_tokens" });
-  assert.equal(modelCalls, 0, "cache-only recovery must not buy a replacement call");
-  assert.ok(!JSON.stringify(loadPipelineJob(legacy.jobId).input).includes(privateReply), "legacy pinned prompt replaced even during cache-only recovery");
-  await runJob(queued(legacy.jobId), worker(legacy));
-  assert.equal(loadPipelineJob(legacy.jobId).quality, "complete");
-  assert.ok(modelCalls > 0, "rebuilt context used for an ordinary commit review");
-  assert.equal(store.loadStudentResponses(legacy.prId)[0].body, privateReply, "existing historical discussion is not deleted");
-
   // Unknown in-flight charges are restored once; active timeout resets independently of spend.
   const accounting = job(1);
   let account = durablePipelineBudget(accounting.jobId, 950000, 60000);
