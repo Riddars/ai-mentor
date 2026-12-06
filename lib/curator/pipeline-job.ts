@@ -8,6 +8,8 @@ import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
 import { dailyTokenLimits } from "./token-limits";
 
 export const CONTEXT_PIPELINE_VERSION = "context-v3.9";
+// Earlier PR checkpoints can contain discussion text in the input or derived results.
+export const PR_CONTEXT_INPUT_VERSION = 2;
 export function pipelineConfigurationFingerprint(): string {
   const settings = ["LLM_PROVIDER", "LLM_MODEL", "AGENT_MODEL", "LLM_FALLBACK_PROVIDER", "LLM_FALLBACK_MODEL",
     "PR_CONTEXT_TOKENS", "PR_MODEL_MAX_OUTPUT_TOKENS", "INITIAL_MAP_CONTEXT_TOKENS", "LLM_FALLBACK_CONTEXT_TOKENS", "PR_TOKENS_PER_RUN", "OVERVIEW_TOKENS_PER_RUN", "PR_TIMEOUT_MS", "INITIAL_OVERVIEW_MODE", "TOKENS_PER_DAY", "TOKENS_PER_PROJECT_DAY",
@@ -21,6 +23,7 @@ export interface PipelineJobState {
   budget?: ExecutionBudgetSnapshot;
   revisions?: { base: string; mergeBase: string; head: string };
   input?: unknown;
+  prInputVersion?: number;
   quality?: "complete" | "limited" | "not_reviewed";
   recovery?: "retryable" | "blocked" | "terminal";
   delivery?: "pending" | "delivered" | "not_applicable";
@@ -113,7 +116,17 @@ export function waitPipelineJob(jobId: number, wait: PipelineWaitError, delayMs:
   getDb().prepare("UPDATE review_jobs SET status='queued', note=?, last_error=?, run_after=datetime('now',?), updated_at=datetime('now') WHERE id=? AND status='running'")
     .run(wait.recovery === "blocked" ? "pipeline-blocked" : null, wait.message, `+${Math.max(1, Math.ceil(delayMs / 1000))} seconds`, jobId);
 }
-export function hasSavedPipelineFinal(jobId: number): boolean {
+export function prCheckpointScope(jobId: number, revisions: NonNullable<PipelineJobState["revisions"]>): string {
+  return `pr:${jobId}:input-v${PR_CONTEXT_INPUT_VERSION}:${hashText(JSON.stringify(revisions))}`;
+}
+
+export function hasSavedPipelineFinal(jobId: number, prReview: boolean): boolean {
+  if (prReview) {
+    const state = loadPipelineJob(jobId);
+    return state.prInputVersion === PR_CONTEXT_INPUT_VERSION && !!state.revisions &&
+      !!getDb().prepare("SELECT 1 FROM context_pipeline_parts WHERE job_id=? AND scope=? AND part_id='pr-final'")
+        .get(jobId, prCheckpointScope(jobId, state.revisions));
+  }
   return !!getDb().prepare("SELECT 1 FROM context_pipeline_parts WHERE job_id=? AND part_id IN ('pr-final','final','audit-final') LIMIT 1").get(jobId);
 }
 

@@ -18,7 +18,7 @@ const store = await import("@/lib/curator/store");
 const { getDb } = await import("@/lib/db");
 const { recoverMergedPullRequests, runJob, deliverReviewNotification } = await import("@/lib/curator/worker");
 const { drainReviewNotifications } = await import("@/lib/curator/notification-outbox");
-const { executeCommentJob, startCommitReview } = await import("@/lib/curator/review");
+const { startCommitReview } = await import("@/lib/curator/review");
 const { checkRepositorySetup, rulesetJson } = await import("@/lib/github/setup");
 
 const repo = { name: "private", private: true, default_branch: "main", owner: { login: "org" } };
@@ -27,11 +27,11 @@ const comments: string[] = [];
 const livePulls = new Map<number, ReturnType<typeof pull>>();
 let brokenModel = false;
 let dropCommentResponse = false;
-let modelCalls = 0;
+let modelCalls = 0, githubCalls = 0;
+const discussionBody = "DISCUSSION_MUST_STAY_OUT_OF_REVIEW";
 let checkId = 0;
 let customAnswer: unknown = null;
 let duringModel: (() => void) | null = null;
-let failAnswerPost = false;
 let rejectReviewPost = false;
 let failPrGet = 0;
 let failCheckPatch = false;
@@ -48,12 +48,14 @@ globalThis.fetch = async (input, init) => {
   const url = new URL(String(input));
   if (url.hostname === "api.openai.com" && url.pathname.endsWith("/chat/completions")) {
     modelCalls++;
+    assert.ok(!String(init?.body).includes(discussionBody));
     duringModel?.(); duringModel = null;
     const content = customAnswer ? JSON.stringify(customAnswer) : brokenModel ? "invalid" : JSON.stringify({ summary: "Fixture review", findings: [
       { title: "Training on test data", status: "open", file: "train.py", lines: "1" }] });
     return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 3 } });
   }
   assert.equal(url.hostname, "api.github.com");
+  githubCalls++;
   const path = url.pathname;
   if (path.endsWith("/hidden/installation")) return new Response(null, { status: 404 });
   if (path.endsWith("/public")) return Response.json({ ...repo, private: false });
@@ -79,10 +81,6 @@ globalThis.fetch = async (input, init) => {
   if (path.includes("/contents/")) return new Response(null, { status: 404 });
   if (path.endsWith("/comments") && init?.method === "POST") {
     const body = JSON.parse(String(init.body)).body as string;
-    if (failAnswerPost && body.includes("ai-curator-once:answer-")) {
-      failAnswerPost = false;
-      throw new Error("POST rejected before GitHub saved comment");
-    }
     if (rejectReviewPost && body.includes("ai-curator-once:review-")) {
       rejectReviewPost = false;
       throw new Error("Review POST rejected");
@@ -124,14 +122,14 @@ async function webhook(action: string, pr: ReturnType<typeof pull>, targetRepo =
     headers: { "x-github-event": "pull_request", "x-hub-signature-256": "sha256=" + signature } }));
   assert.equal(result.status, 200);
 }
-async function studentComment(prNumber: number, commentId: number) {
-  const body = JSON.stringify({ action: "created", repository: repo, installation: { id: 1 },
+async function discussion(prNumber: number, commentId: number, login: string, action = "created", event = "issue_comment") {
+  const body = JSON.stringify({ action, repository: repo, installation: { id: 1 },
     issue: { number: prNumber, pull_request: {} },
-    comment: { id: commentId, body: "Я исправил замечание", user: { login: "student" }, author_association: "MEMBER" },
+    comment: { id: commentId, body: discussionBody, user: { login }, author_association: "MEMBER" },
     sender: { type: "User" } });
   const signature = createHmac("sha256", "test").update(body).digest("hex");
   const result = await POST(new Request("http://localhost/api/github/webhook", { method: "POST", body,
-    headers: { "x-github-event": "issue_comment", "x-hub-signature-256": "sha256=" + signature } }));
+    headers: { "x-github-event": event, "x-github-delivery": "discussion-" + commentId + "-" + action, "x-hub-signature-256": "sha256=" + signature } }));
   assert.equal(result.status, 200);
 }
 const db = getDb();
@@ -197,18 +195,24 @@ try {
   await webhook("opened", { ...pull(5, false), state: "open" });
   db.prepare("UPDATE review_jobs SET run_after = datetime('now') WHERE status = 'queued'").run();
   const early = await runNext();
-  await studentComment(5, 501);
-  await studentComment(5, 501);
-  await drainReviewNotifications(deliverReviewNotification);
-  assert.equal(comments.filter((comment) => comment.includes("ai-curator-once:reply-501")).length, 1);
-  const beforeMerge = comments.length;
+  const beforeDiscussion = { modelCalls, githubCalls, comments: comments.length };
+  await discussion(5, 501, "student");
+  await discussion(5, 501, "student");
+  await discussion(5, 502, "supervisor");
+  await discussion(5, 502, "supervisor", "edited");
+  await discussion(5, 503, "supervisor", "created", "pull_request_review_comment");
+  // A signed discussion event does not need the remote API, even to check membership.
+  assert.equal(githubCalls, beforeDiscussion.githubCalls);
   await webhook("closed", pull(5));
-  assert.equal(comments.length, beforeMerge);
-  await runNext();
-  assert.equal(comments.filter((comment) => comment.includes("ai-curator-once:answer-501")).length, 1);
-  const replyJob = db.prepare("SELECT id FROM review_jobs WHERE kind = 'comment' ORDER BY id DESC LIMIT 1").get() as { id: number };
-  await executeCommentJob({ owner: "org", repo: "private", prNumber: 5, installationId: 1, commentId: 501 }, replyJob.id);
-  assert.equal(comments.filter((comment) => comment.includes("ai-curator-once:answer-501")).length, 1);
+  await discussion(5, 504, "student");
+  await drainReviewNotifications(deliverReviewNotification);
+  assert.equal(comments.length, beforeDiscussion.comments);
+  assert.equal(modelCalls, beforeDiscussion.modelCalls);
+  assert.deepEqual(store.loadStudentResponses(early.prId), []);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM review_jobs WHERE kind='comment'").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM analyses WHERE trigger='comment'").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM review_notifications WHERE effect_key LIKE 'comment:%'").get()?.n, 0);
+  console.log("ok discussion on an open or merged PR produces no review, replies or new findings");
   const publicRepo = { ...repo, name: "public", private: false };
   const publicProject = store.createProjectManual("org", "public");
   const publicPr = { ...pull(10, false), state: "open", base: { ref: "main", repo: publicRepo } };
@@ -241,50 +245,21 @@ try {
   const baseJob = await runNext();
   const finding = db.prepare("SELECT id FROM findings WHERE pull_request_id = ? ORDER BY id DESC LIMIT 1").get(baseJob.prId) as { id: number };
 
-  await studentComment(20, 2001);
-  brokenModel = true;
-  await runNext();
-  brokenModel = false;
-  const invalidReply = comments.find((c) => c.includes("ai-curator-once:answer-2001"));
-  assert.ok(invalidReply?.includes("Не удалось проверить комментарий"));
-  assert.ok(!invalidReply?.includes("Комментарий проверен"));
-  console.log("ok invalid model responses are reported as failure");
-
-  await studentComment(20, 2002);
-  customAnswer = { summary: "Explanation accepted", findings: [{ prior_id: finding.id,
-    title: "Training on test data", status: "dismissed", reason: "Explanation proves no issue" }] };
-  failAnswerPost = true;
-  await runNext();
-  assert.equal(db.prepare("SELECT status FROM findings WHERE id = ?").get(finding.id)?.status, "dismissed");
-  assert.equal(comments.some((c) => c.includes("ai-curator-once:answer-2002")), false);
-  db.prepare("UPDATE review_jobs SET run_after = datetime('now') WHERE status = 'queued'").run();
-  customAnswer = null;
-  const callsBeforePublication = modelCalls;
-  process.env.REVIEW_DAILY_LIMIT = "0"; // Publication must bypass model budgets.
-  await runNext();
-  delete process.env.REVIEW_DAILY_LIMIT;
-  assert.equal(modelCalls, callsBeforePublication);
-  const retriedReply = comments.find((c) => c.includes("ai-curator-once:answer-2002"));
-  assert.ok(retriedReply?.includes("снято"));
-  console.log("ok rejected POST resumes the exact saved answer without another model call");
-
-  db.prepare("UPDATE findings SET status = 'open' WHERE id = ?").run(finding.id);
-  await studentComment(20, 2003);
-  customAnswer = { summary: "Stale answer", findings: [{ prior_id: finding.id,
-    title: "Training on test data", status: "dismissed", reason: "Old-head explanation" }] };
-  duringModel = () => { store.upsertPullRequest(project.id, 20, { state: "open", headSha: "new-head" }); };
-  await runNext();
-  customAnswer = null;
-  assert.equal(store.getPullRequest(baseJob.prId)?.headSha, "new-head");
+  store.saveStudentResponse({ prId: baseJob.prId, login: "student", commentId: 2001, body: discussionBody });
+  await discussion(20, 2002, "supervisor");
   assert.equal(db.prepare("SELECT status FROM findings WHERE id = ?").get(finding.id)?.status, "open");
-  const oldAnalysis = db.prepare("SELECT head_sha FROM analyses WHERE pull_request_id = ? AND trigger = 'comment' ORDER BY id DESC LIMIT 1").get(baseJob.prId);
-  assert.equal(oldAnalysis?.head_sha, "final");
-  assert.equal(db.prepare("SELECT outcome FROM analyses WHERE pull_request_id = ? ORDER BY id DESC LIMIT 1").get(baseJob.prId)?.outcome, "stale");
-  assert.equal(comments.some((c) => c.includes("ai-curator-once:answer-2003")), false);
-  livePulls.set(20, { ...pull(20, false), state: "open", head: { sha: "new-head", ref: "work" } });
-  await runNext();
-  customAnswer = null;
-  console.log("ok stale reply leaves finding open and retries on current head");
+  store.setFindingStatusByPerson({ findingId: finding.id, status: "dismissed", reason: "False finding", actor: "supervisor" });
+  assert.equal(db.prepare("SELECT status FROM findings WHERE id = ?").get(finding.id)?.status, "dismissed");
+
+  const beforeNewCommit = modelCalls;
+  await webhook("synchronize", { ...pull(20, false), state: "open", head: { sha: "new-head", ref: "work" } });
+  db.prepare("UPDATE review_jobs SET run_after=datetime('now') WHERE status='queued'").run();
+  const nextCommit = await runNext();
+  assert.equal(nextCommit.headSha, "new-head");
+  assert.equal(modelCalls, beforeNewCommit + 1);
+  assert.equal(store.loadStudentResponses(baseJob.prId)[0]?.body, discussionBody);
+  assert.equal(db.prepare("SELECT status FROM findings WHERE id = ?").get(finding.id)?.status, "dismissed");
+  console.log("ok new commit is reviewed without historical discussion and preserves a supervisor dismissal");
 
   const newer = { ...pull(21, false), state: "open", head: { sha: "newest-head", ref: "work" } };
   await webhook("opened", newer);

@@ -1,11 +1,10 @@
 import { getDb } from "@/lib/db";
 import { collectFullReviewContext } from "./context";
 import { recordJobEvent, saveAnalysisDiagnostics } from "./diagnostics";
-import { hashText } from "./context-parts";
 import { runPrPipeline, type PrPipelineResult } from "./pr-pipeline";
 import { sqlitePipelineStore } from "./pipeline-store";
 import { withReviewRepository } from "./pr-full-diff";
-import { durablePipelineBudget, loadPipelineJob, patchPipelineJob, pipelineConfigurationFingerprint, pipelineFailure, PipelineWaitError } from "./pipeline-job";
+import { durablePipelineBudget, loadPipelineJob, patchPipelineJob, pipelineConfigurationFingerprint, pipelineFailure, PipelineWaitError, PR_CONTEXT_INPUT_VERSION, prCheckpointScope } from "./pipeline-job";
 import { confirmMergedFixes, renderComment, afterReviewReconciliation, StaleReviewError, type ReviewOutcome, type ReviewParams, type ReviewRunContext } from "./review";
 import { applyReconciliation, getPullRequest, loadOpenFindings, recordAnalysis, saveReviewResult } from "./store";
 import type { PrPipelineOptions } from "./pr-pipeline";
@@ -56,11 +55,12 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
       const revisions = { base: repository.base, mergeBase: repository.mergeBase, head: repository.head };
       const sameRevision = !pinned.revisions || pinned.revisions.base === repository.base && pinned.revisions.mergeBase === repository.mergeBase;
       if (!sameRevision) recordJobEvent(jobId, { type: "pr_base_replanned", previous: pinned.revisions, revisions });
-      input = (sameRevision ? pinned.input as typeof input : undefined) ?? await collectFullReviewContext(params, prId, repository);
-      patchPipelineJob(jobId, { revisions, input, configuration, delivery: "not_applicable" });
+      input = (sameRevision && pinned.prInputVersion === PR_CONTEXT_INPUT_VERSION ? pinned.input as typeof input : undefined)
+        ?? await collectFullReviewContext(params, prId, repository);
+      patchPipelineJob(jobId, { revisions, input, prInputVersion: PR_CONTEXT_INPUT_VERSION, configuration, delivery: "not_applicable" });
       result = await runPrPipeline({ repository, context: input.prompt, ...targets, budget,
-        prior: input.prior, dismissed: input.dismissed, responses: input.responses, ask: dependencies?.ask,
-        store: sqlitePipelineStore(`pr:${jobId}:` + hashText(JSON.stringify(revisions)), jobId),
+        prior: input.prior, dismissed: input.dismissed, ask: dependencies?.ask,
+        store: sqlitePipelineStore(prCheckpointScope(jobId, revisions), jobId),
         capabilityKey: configuration, onEvent: event => { recordJobEvent(jobId, event); execution.persist(); } });
       const issues = result.diagnostics.issues as Array<{ reason: string; retryable: boolean }>;
       if (issues.some(i => i.retryable || automaticallyRetryExecution(i.reason))) throw new PipelineWaitError(issues.find(i => i.retryable || automaticallyRetryExecution(i.reason))!.reason, "retryable");
@@ -94,7 +94,7 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
         allowedPriorIds: new Set(captured.prior.map(p => p.id)), reopenableIds: new Set(captured.dismissed.map(p => p.id)),
         allowNew: true, changed: completed.changed, fixesFinal, finalFixIds, branch: params.headRef ?? getPullRequest(prId)?.headRef ?? null,
       });
-      afterReviewReconciliation(params, prId, "commit", fixesFinal, kept);
+      afterReviewReconciliation(params, prId, fixesFinal, kept);
       const report: ReviewOutcome = { analysisId, comment: renderComment(completed.result, statusChanges, { kept }),
         outcome, summary: completed.result.summary, statusChanges, kept };
       patchPipelineJob(jobId, { quality: completed.quality, recovery: "terminal", delivery: "pending", reason: completed.quality === "complete" ? "completed" : "limited" });

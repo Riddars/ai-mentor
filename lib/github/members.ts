@@ -1,8 +1,7 @@
 import { getInstallationToken } from "@/lib/github/auth";
 import { githubRequest } from "@/lib/github/api";
 
-// Who counts as a project member: only their PRs are reviewed and only their comments are
-// taken as student replies (repositories are public, anyone could comment). The
+// Who counts as a project member: the curator reviews their PRs. The
 // `author_association` of an event is a fast path only: members of an organisation with a
 // private membership (the default) show up there as outsiders, so otherwise the member's
 // permission on the repository is asked from GitHub.

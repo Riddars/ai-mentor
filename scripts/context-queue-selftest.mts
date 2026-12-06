@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import { createModels, fauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { diffSources, type DiffChange, type ReviewRepository } from "@/lib/curator/pr-full-diff";
+import { sqlitePipelineStore } from "@/lib/curator/pipeline-store";
 import { ExecutionBudgetError } from "@/lib/llm/execution";
 import type { ContextReviewDependencies } from "@/lib/curator/context-review";
 
@@ -28,8 +29,10 @@ const comments = new Map<string, string>();
 let modelCalls = 0, limited = false, refresh = false, failPost = false, liveBase = base, httpRejection = 0, candidate = false, liveMerged = false;
 const faux = fauxProvider(), models = createModels(); models.setProvider(faux.provider);
 let activeJob = 0;
-faux.setResponses(Array.from({ length: 30 }, () => () => {
+const discussionBody = "LEGACY_DISCUSSION_MUST_NOT_REACH_THE_MODEL";
+faux.setResponses(Array.from({ length: 30 }, () => context => {
   modelCalls++;
+  assert.ok(!JSON.stringify(context.messages).includes(discussionBody));
   assert.ok(loadPipelineJob(activeJob).budget?.calls.some(c => c.status === "started"), "request start is durable before provider execution");
   return fauxAssistantMessage(fauxText(JSON.stringify({ summary: "Reviewed", changes: "Changed return value", unresolved: limited ? ["cannot verify fixture"] : [], refresh_overview: refresh ? "Changed public contract" : null,
     findings: candidate || limited ? [{ prior_id: null, status: "open", area: "code", severity: "important", title: "Fixture error", description: "wrong value", evidence: "return 2", impact: "wrong output", recommendation: "restore", verify: "return 1", root_cause: "changed value", source_ids: [repository.sources[0].id], locations: [{ kind: "file", target: "code.ts", detail: limited ? "0" : "1" }] }] : [] })));
@@ -66,7 +69,7 @@ function worker(fixture: ReturnType<typeof job>, maxTokens = 950000, selectedRep
       stage: report => store.stageJobPublication(queued.id, report.analysisId, `review-${queued.id}`, report.comment),
     }, { targets: { ...targets, maxTokens }, withRepository: async (_params, consume) => consume(selectedRepository), ask });
     await executeCommitJob(fixture.params, fixture.prId, queued.id, 0, options?.cacheOnly);
-  }, runComment: async () => {}, runOverview: async () => {}, concludeUnreviewed: async () => {}, concludePublished: async () => {}, reportFailure: async () => {} };
+  }, runOverview: async () => {}, concludeUnreviewed: async () => {}, concludePublished: async () => {}, reportFailure: async () => {} };
 }
 function queued(id: number) {
   getDb().prepare("UPDATE review_jobs SET status='queued', run_after=datetime('now') WHERE id=?").run(id);
@@ -133,6 +136,28 @@ try {
   const spent = loadPipelineJob(boundary.jobId).budget!.spent;
   assert.equal(billed, spent.input + spent.output);
   store.finishJob(boundary.jobId, "done");
+
+  // Upgrading while waiting on a PR prepared by the old worker must not restore its input
+  // or admit an over-budget job on the strength of the old final checkpoint.
+  const legacy = job(20);
+  store.saveStudentResponse({ prId: legacy.prId, login: "student", commentId: 20, body: discussionBody });
+  const legacyResponses = store.loadStudentResponses(legacy.prId);
+  patchPipelineJob(legacy.jobId, { revisions: { base, mergeBase: repository.mergeBase, head },
+    input: { prompt: discussionBody, responses: legacyResponses, prior: [], dismissed: [] } });
+  sqlitePipelineStore(`pr:${legacy.jobId}:old-revisions`, legacy.jobId).save("pr-final", "legacy", {
+    content: discussionBody, provider: "fixture", model: "fixture", usage: { input: 0, output: 0 },
+  });
+  process.env.TOKENS_PER_DAY = "1";
+  await runJob(queued(legacy.jobId), { ...worker(legacy),
+    runCommit: async () => assert.fail("old checkpoint must not admit an over-budget review") });
+  assert.equal(getDb().prepare("SELECT note FROM review_jobs WHERE id=?").get(legacy.jobId)?.note, "budget-wait");
+  delete process.env.TOKENS_PER_DAY;
+  const beforeUpgrade = modelCalls;
+  await runJob(queued(legacy.jobId), worker(legacy));
+  assert.ok(modelCalls > beforeUpgrade);
+  assert.equal(loadPipelineJob(legacy.jobId).quality, "complete");
+  assert.ok(!JSON.stringify(loadPipelineJob(legacy.jobId).input).includes(discussionBody));
+  assert.equal(store.loadStudentResponses(legacy.prId)[0]?.body, discussionBody);
 
   // Base changes keep the same job/budget but never mix old source checkpoints.
   const moved = job(6); liveBase = "e".repeat(40);

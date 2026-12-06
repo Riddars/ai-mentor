@@ -8,8 +8,7 @@ import { CHECK_NAME, concludeCheckRun, createCheckRun } from "@/lib/github/check
 import { isProjectMember } from "@/lib/github/members";
 import { handlePullRequest } from "@/lib/curator/simulate";
 import { handlePullRequestClosed, startCommitReview, type ClosedPullRequest } from "@/lib/curator/review";
-import { acknowledgePullRequest, acknowledgeStudentComment } from "@/lib/curator/acknowledgements";
-import { intakeStudentComment } from "@/lib/curator/reply-backfill";
+import { acknowledgePullRequest } from "@/lib/curator/acknowledgements";
 import {
   findProjectForRepository,
   recordProjectActivity,
@@ -87,7 +86,10 @@ export async function POST(req: Request) {
     recordProjectActivity(project.id, at);
   }
 
-  const prNumber = payload.pull_request?.number ?? payload.issue?.number ?? payload.check_run?.pull_requests?.[0]?.number ?? 0;
+  // Discussion counts as project activity, but its text is outside the review workflow.
+  if (isComment) return Response.json({ ok: true });
+
+  const prNumber = payload.pull_request?.number ?? payload.check_run?.pull_requests?.[0]?.number ?? 0;
   return withPrLock({ owner: project.owner, repo: project.repo, prNumber }, async () => {
     // Someone accepted an invitation to the repository (a student) or lost access to it.
     if (isMember) {
@@ -142,7 +144,7 @@ export async function POST(req: Request) {
       });
     }
 
-    // Only PRs and comments of project members count (lib/github/members.ts).
+    // Review PRs from project members (lib/github/members.ts).
     const memberOf = async (login: string | undefined, association: string | undefined) =>
       payload.installation?.id !== undefined &&
       (await isProjectMember({
@@ -211,25 +213,6 @@ export async function POST(req: Request) {
         }
       } catch (error) {
         return failed("failed to handle pull_request", error);
-      }
-    } else if (
-      isComment &&
-      config.reviewer === "llm" &&
-      payload.action === "created" &&
-      payload.issue?.pull_request &&
-      payload.sender?.type !== "Bot" &&
-      payload.installation?.id !== undefined
-    ) {
-      try {
-        const intake = await intakeStudentComment(project, payload.issue.number, payload.installation.id, payload.comment);
-        if (intake === "ignored") return Response.json({ ok: true, ignored: "comment is not an eligible student reply" });
-        await acknowledgeStudentComment({
-          owner: project.owner, repo: project.repo,
-          prNumber: payload.issue.number, installationId: payload.installation.id,
-          commentId: payload.comment.id,
-        });
-      } catch (error) {
-        return failed("failed to handle a student comment", error);
       }
     } else if (isRerun && config.reviewer === "llm" && payload.installation?.id !== undefined) {
       // «Re-run» у проверки в GitHub — разобрать этот коммит заново.

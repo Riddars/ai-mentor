@@ -20,7 +20,7 @@ const targets = { primary: { provider: "fixture", model: faux.getModel(), stream
   fallback: undefined, useModelOutputLimit: false, maxTokens: 950000, timeoutMs: 60000 };
 const db = getDb(), project = store.createProjectManual("org", "repo"), holderProject = store.createProjectManual("org", "other");
 const sha = "a".repeat(40);
-const deps = { runComment: async () => {}, runOverview: async () => {}, concludeUnreviewed: async () => {}, concludePublished: async () => {}, reportFailure: async () => {} };
+const deps = { runOverview: async () => {}, concludeUnreviewed: async () => {}, concludePublished: async () => {}, reportFailure: async () => {} };
 
 function createJob(projectId: number, number: number) {
   const prId = store.upsertPullRequest(projectId, number, { headSha: sha, state: "open" });

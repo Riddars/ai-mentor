@@ -8,15 +8,15 @@ import { dailyTokenLimits } from "@/lib/curator/token-limits";
 const dir = mkdtempSync(join(tmpdir(), "curator-token-limits-"));
 process.env.DATABASE_PATH = join(dir, "test.db");
 const { getDb } = await import("@/lib/db");
-const { createProjectManual, enqueueCommentJob, upsertPullRequest } = await import("@/lib/curator/store");
+const { createProjectManual, enqueueCommitJob, upsertPullRequest } = await import("@/lib/curator/store");
 const { queueSettings } = await import("@/lib/curator/review");
 const { admitPipelineDailyCall } = await import("@/lib/curator/pipeline-job");
 const db = getDb();
 try {
   const project = createProjectManual("fixture", "repo");
-  const pr = upsertPullRequest(project, 1);
-  enqueueCommentJob({ prId: pr, payload: {} });
-  const job = Number(db.prepare("SELECT id FROM review_jobs").get()?.id);
+  const pr = upsertPullRequest(project, 1, { headSha: "fixture" });
+  const { jobId: job } = enqueueCommitJob({ prId: pr, headSha: "fixture", payload: {}, delayMs: 0, deadlineMs: 60_000 });
+  assert.ok(job);
 
   delete process.env.TOKENS_PER_DAY;
   delete process.env.TOKENS_PER_PROJECT_DAY;

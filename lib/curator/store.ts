@@ -596,10 +596,6 @@ export function setProjectStatus(id: number, status: ProjectStatus): void {
   getDb()
     .prepare(
       `UPDATE projects SET status = @status, updated_at = datetime('now'),
-       reply_sync_from = CASE WHEN status = 'paused' AND @status = 'active'
-         THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE reply_sync_from END,
-       reply_sync_at = CASE WHEN status = 'paused' AND @status = 'active'
-         THEN strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 second') ELSE reply_sync_at END,
        pause_reason = CASE WHEN @status = 'paused' THEN 'manual' ELSE NULL END,
        paused_at = CASE WHEN @status = 'paused' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE NULL END,
        activity_at = CASE WHEN @status = 'active' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE activity_at END,
@@ -1956,39 +1952,6 @@ function supersedeCommitJobsLocked(prId: number, onSupersededCheck?: (checkRunId
 }
 
 /**
- * Save a student reply and queue its reconciliation in one transaction, so a reply is
- * never stored without its job. False when the comment was already saved.
- */
-export function saveReplyAndEnqueue(params: {
-  prId: number;
-  commentId: number;
-  login: string | null;
-  body: string;
-  payload: unknown;
-}): boolean {
-  const db = getDb();
-  db.exec("BEGIN");
-  try {
-    const isNew = saveStudentResponse(params);
-    if (isNew) enqueueCommentJob({ prId: params.prId, payload: params.payload });
-    db.exec("COMMIT");
-    return isNew;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-export function enqueueCommentJob(params: { prId: number; payload: unknown }): void {
-  getDb()
-    .prepare(
-      `INSERT INTO review_jobs (pull_request_id, kind, payload)
-       VALUES (@prId, 'comment', @payload)`,
-    )
-    .run({ prId: params.prId, payload: JSON.stringify(params.payload) });
-}
-
-/**
  * A commit job for this PR and head exists: queued or running (`activeOnly`), or in any
  * state but replaced — then a failed head is not retried on its own.
  */
@@ -2023,6 +1986,11 @@ export function bringCommitJobForward(prId: number): boolean {
     )
     .run({ prId });
   return res.changes > 0;
+}
+
+export function retirePendingCommentJobs(): void {
+  getDb().prepare(`UPDATE review_jobs SET status='superseded', note=NULL, updated_at=datetime('now')
+    WHERE kind='comment' AND status IN ${ACTIVE_JOB}`).run();
 }
 
 /** After a restart nothing is running: interrupted jobs go back to the queue. */

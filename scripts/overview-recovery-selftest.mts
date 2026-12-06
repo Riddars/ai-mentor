@@ -132,7 +132,7 @@ const partialProject = upsertProject("sample","partial-project");
 enqueueOverviewJob(partialProject,{reason:"manual"},true);
 const partialJob = listDueJobs(100).find(item => item.projectId===partialProject)!;
 const deps = {
-  runCommit:async()=>{},runComment:async()=>{},concludeUnreviewed:async()=>{},concludePublished:async()=>{},reportFailure:async()=>{},
+  runCommit:async()=>{},concludeUnreviewed:async()=>{},concludePublished:async()=>{},reportFailure:async()=>{},
   runOverview:async (attempt: typeof partialJob) => {
     assert.equal(attempt.attempts,1);
     return {quality:"partial" as const,reason:"tool_limit"};

@@ -7,7 +7,7 @@ import { dailyTokenLimits } from "./token-limits";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken } from "@/lib/github/auth";
 import { concludeCheckRun, createCheckRun } from "@/lib/github/checks";
-import { findIssueComment, issueCommentExists, postIssueCommentOnce } from "@/lib/github/comments";
+import { findIssueComment, postIssueCommentOnce } from "@/lib/github/comments";
 import { chat, type ChatMessage, type ChatResult } from "@/lib/llm/chat";
 import { addSpend, emptySpend, mergeSpend, type Spend } from "@/lib/llm/spend";
 import { getConfig, reviewMode } from "@/lib/config";
@@ -35,7 +35,6 @@ import {
   getPullRequest,
   setJobCheckRun,
   takeOverviewRequest,
-  getPullRequestHead,
   hasJobForHead,
   getProjectByRepo,
   hasSuccessfulCommitAnalysis,
@@ -317,11 +316,10 @@ export interface ReviewRunContext {
 async function runReview(
   params: ReviewParams,
   prId: number,
-  trigger: "commit" | "comment",
   context: ReviewRunContext = {},
 ): Promise<ReviewOutcome> {
   let selectedMode: string | undefined;
-  if (trigger === "commit" && context.jobId !== undefined) {
+  if (context.jobId !== undefined) {
     const { getDb } = await import("@/lib/db");
     const row = getDb().prepare("SELECT json_extract(payload,'$.reviewMode') AS mode FROM review_jobs WHERE id=?").get(context.jobId);
     const mode = typeof row?.mode === "string" ? row.mode : reviewMode();
@@ -337,7 +335,7 @@ async function runReview(
   let result: { answer: ChatResult; parsed: ReconcileResult | null } | null = null;
   let agentNote: string | null = null;
   let agentLog: string | null = null;
-  if (trigger === "commit" && (selectedMode ?? reviewMode()) === "agent") {
+  if ((selectedMode ?? reviewMode()) === "agent") {
     const attempt = context.attempt ?? 0;
     mode = "agent_fallback";
     if (attempt < MAX_AGENT_ATTEMPTS) {
@@ -363,7 +361,7 @@ async function runReview(
     recordAnalysis({
       prId,
       headSha: params.headSha,
-      trigger,
+      trigger: "commit",
       outcome,
       summary,
       provider: answer?.provider ?? tokens.provider,
@@ -375,7 +373,7 @@ async function runReview(
       tokensOut: tokens.output,
       viewedFiles: viewed,
       // A commit review may ask to re-read the project once the PR reaches the main branch.
-      overviewReason: outcome === "ok" && trigger === "commit" ? (result?.parsed?.refreshOverview ?? null) : null,
+      overviewReason: outcome === "ok" ? (result?.parsed?.refreshOverview ?? null) : null,
       agentLog,
     });
 
@@ -453,13 +451,13 @@ async function runReview(
     const { statusChanges, kept } = applyReconciliation(prId, analysisId, parsed, {
       allowedPriorIds: priorIds,
       reopenableIds,
-      allowNew: trigger === "commit",
+      allowNew: true,
       fixesFinal,
       finalFixIds,
       changed,
       branch: params.headRef ?? getPullRequest(prId)?.headRef ?? null,
     });
-    afterReviewReconciliation(params, prId, trigger, fixesFinal, kept);
+    afterReviewReconciliation(params, prId, fixesFinal, kept);
     // Findings of other PRs the model only left open go to the list of the rest of the project,
     // not among this PR's findings; so the student sees the whole project without repeats.
     const open = loadOpenFindings(prId).filter((f) => f.status !== "pending");
@@ -484,8 +482,8 @@ async function runReview(
 const MAX_AGENT_ATTEMPTS = 2;
 
 /** Shared by legacy and full-diff adapters, inside the reconciliation/outbox transaction. */
-export function afterReviewReconciliation(params: ReviewParams, prId: number, trigger: "commit" | "comment", fixesFinal: boolean, kept: KeptFinding[]): void {
-  if (trigger === "commit" && fixesFinal) overviewAfterMerge(prId, false);
+export function afterReviewReconciliation(params: ReviewParams, prId: number, fixesFinal: boolean, kept: KeptFinding[]): void {
+  if (fixesFinal) overviewAfterMerge(prId, false);
   if (fixesFinal && kept.some(f => f.fixNotCounted)) {
     const project = getProjectByRepo(params.owner, params.repo);
     if (project) startOverview(project.id, "merge");
@@ -958,7 +956,7 @@ export async function executeCommitJob(
     stageJobPublication(jobId, result.analysisId, `review-${jobId}`, body);
   };
   if (!stagedJobPublication(jobId)) {
-    await runReview(params, prId, "commit", {
+    await runReview(params, prId, {
       isCurrent,
       validateCurrent: () => validateReviewHead(params, prId),
       fixesFinal: () => getPullRequest(prId)?.mergedIntoDefault ?? false,
@@ -988,118 +986,18 @@ export async function executeCommitJob(
 /**
  * Разбор не удался за всё окно повторов: записать сбой (виден в панели) и сообщить в PR.
  */
-export async function reportReviewFailure(
-  params: { owner: string; repo: string; prNumber: number; installationId: number; headSha?: string; commentId?: number },
-  prId: number,
-  kind: "commit" | "comment" | "overview",
-  jobId?: number,
-): Promise<void> {
+export async function reportReviewFailure(params: ReviewParams, prId: number, jobId: number): Promise<void> {
   recordAnalysis({
     prId,
-    headSha: params.headSha ?? getPullRequestHead(prId) ?? "unknown",
-    trigger: kind,
+    headSha: params.headSha,
+    trigger: "commit",
     outcome: "error",
   });
-  if (kind === "commit" || (kind === "comment" && params.commentId !== undefined)) {
-    await postIssueCommentOnce({
-      owner: params.owner,
-      repo: params.repo,
-      issueNumber: params.prNumber,
-      key: kind === "comment" ? `answer-${params.commentId}` : `review-${jobId ?? `${prId}-${params.headSha ?? "unknown"}`}`,
-      body: kind === "comment"
-        ? `${COMMENT_MARKER}\n\nНе удалось проверить комментарий: сервис анализа был недоступен. Руководитель видит сбой в панели.`
-        : `${COMMENT_MARKER}\n\nНе удалось выполнить разбор изменений: сервис анализа был ` +
-          "недоступен. Руководитель видит это в панели и может перезапустить разбор.",
-      installationId: params.installationId,
-    });
-  }
-}
-
-/** Данные комментария студента, из которых запускается сверка по объяснению. */
-export interface CommentReviewParams {
-  owner: string;
-  repo: string;
-  prNumber: number;
-  installationId: number;
-  commentId: number;
-}
-
-/**
- * Сверка по ответу студента (задача очереди; сам ответ уже сохранён вебхуком). Новый
- * check-run НЕ создаём: он относится к коммиту, а не к ответу студента.
- * Сверяем статусы на текущем head PR и отвечаем студенту.
- */
-export async function executeCommentJob(params: CommentReviewParams, jobId: number): Promise<void> {
-  if (stagedJobPublication(jobId)) {
-    await publishStagedResult(params, jobId);
-    return;
-  }
-  if (await issueCommentExists({
-    owner: params.owner, repo: params.repo, issueNumber: params.prNumber,
-    installationId: params.installationId, key: `answer-${params.commentId}`,
-  })) return;
-  const postReply = (body: string) => postIssueCommentOnce({
-    owner: params.owner, repo: params.repo, issueNumber: params.prNumber,
-    installationId: params.installationId, key: `answer-${params.commentId}`, body,
+  await postIssueCommentOnce({
+    ...params,
+    issueNumber: params.prNumber,
+    key: `review-${jobId}`,
+    body: `${COMMENT_MARKER}\n\nНе удалось выполнить разбор изменений: сервис анализа был ` +
+      "недоступен. Руководитель видит это в панели и может перезапустить разбор.",
   });
-  const { pr, reviewParams, prId } = await withPrLock(params, async () => {
-    const token = await getInstallationToken(params.installationId);
-    const pr = await githubRequest<ClosedPullRequest & { head: { sha: string; ref: string }; user: { login: string } }>(
-      `/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`,
-      { token },
-    );
-
-    const reviewParams: ReviewParams = {
-      owner: params.owner,
-      repo: params.repo,
-      prNumber: params.prNumber,
-      headSha: pr.head.sha,
-      installationId: params.installationId,
-      author: pr.user.login,
-      title: pr.title,
-      // Comments arrive for merged/closed PRs too — keep the real state in memory.
-      state: pr.state === "open" ? "open" : pr.merged ? "merged" : "closed",
-      baseRef: pr.base.ref,
-      headRef: pr.head.ref,
-      mergedIntoDefault: pr.merged && pr.base.ref === pr.base.repo.default_branch,
-    };
-    const prId = persistPrContext(reviewParams);
-    return { pr, reviewParams, prId };
-  });
-  try {
-    // Closed without merge: its fixes never land and its branch findings no longer count,
-    // so a reply there is kept but not reconciled — the model is not called.
-    if (reviewParams.state === "closed") {
-      await postReply(`${COMMENT_MARKER}\n\nPR закрыт без слияния. Повторная проверка комментария не выполняется.`);
-      return;
-    }
-    if (loadOpenFindings(prId).length === 0) {
-      await postReply(`${COMMENT_MARKER}\n\nКомментарий получен. Открытых замечаний для повторной проверки нет.`);
-      return; // сверять нечего — модель не вызываем
-    }
-
-    await runReview(reviewParams, prId, "comment", {
-      isCurrent: () => {
-        const current = getPullRequest(prId);
-        return current?.headSha === reviewParams.headSha && current.state !== "closed";
-      },
-      validateCurrent: () => validateReviewHead(reviewParams, prId),
-      fixesFinal: () => getPullRequest(prId)?.mergedIntoDefault ?? false,
-      stage: (outcome) => {
-        const reply = outcome.outcome !== "ok"
-          ? `${COMMENT_MARKER}\n\nНе удалось проверить комментарий: ответ модели не удалось разобрать. Статусы замечаний не изменены.`
-          : renderReplyComment(outcome.statusChanges, outcome.kept) ||
-            `${COMMENT_MARKER}\n\nКомментарий проверен. Статус замечаний не изменился.`;
-        stageJobPublication(jobId, outcome.analysisId, `answer-${params.commentId}`, reply);
-      },
-    });
-    await publishStagedResult(params, jobId);
-  } finally {
-    // A reply on a closed PR: settle its findings as its close does — the close event may
-    // have been missed, and a fix accepted after a merge into another branch moves on.
-    if (pr.state !== "open") {
-      const project = getProjectByRepo(params.owner, params.repo);
-      if (project) await handlePullRequestClosed(project, params.prNumber, params.installationId);
-    }
-  }
 }

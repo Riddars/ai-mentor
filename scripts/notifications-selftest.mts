@@ -14,7 +14,7 @@ delete process.env.GITHUB_APP_PRIVATE_KEY_PATH;
 
 const { getDb } = await import("@/lib/db");
 const store = await import("@/lib/curator/store");
-const { acknowledgePullRequest, acknowledgeStudentComment } = await import("@/lib/curator/acknowledgements");
+const { acknowledgePullRequest } = await import("@/lib/curator/acknowledgements");
 const { drainReviewNotifications } = await import("@/lib/curator/notification-outbox");
 const { startCommitReview } = await import("@/lib/curator/review");
 const { backgroundReviewTask, runJob, deliverReviewNotification } = await import("@/lib/curator/worker");
@@ -93,16 +93,36 @@ try {
   assert.equal(pending("pr"), 0);
   assert.equal(ackPulls, 1, "no late 'we started' ACK after review publication");
 
-  const comment = { ...dest, prNumber: 2, commentId: 205 };
-  const commentPr = store.upsertPullRequest(project, 2, { state: "open" });
-  store.enqueueCommentJob({ prId: commentPr, payload: { ...comment, commentId: 204 } });
-  db.prepare("UPDATE review_jobs SET status='done' WHERE pull_request_id=? AND kind='comment'").run(commentPr);
-  await acknowledgeStudentComment(comment);
+  await acknowledgePullRequest({ ...dest, prNumber: 2 });
   await drain();
-  assert.equal(pending("comment:205"), 1, "same PR's earlier answer does not suppress a new comment ACK");
+  assert.equal(pending("pr"), 1, "a lost response leaves the ACK pending");
   due(); await drain();
-  assert.equal(pending("comment:205"), 0);
+  assert.equal(pending("pr"), 0);
   assert.equal(posted.get("/repos/org/repo/issues/2/comments")?.length, 1, "lost ACK response is deduped by its GitHub marker");
+
+  const legacyPr = store.upsertPullRequest(project, 3, { state: "open" });
+  const legacyPayload = JSON.stringify({ ...dest, prNumber: 3, commentId: 205 });
+  const insertJob = db.prepare("INSERT INTO review_jobs(pull_request_id, kind, payload, status) VALUES (?,'comment',?,?)");
+  const queuedId = insertJob.run(legacyPr, legacyPayload, "queued").lastInsertRowid;
+  const completedId = insertJob.run(legacyPr, legacyPayload, "done").lastInsertRowid;
+  const stagedAnalysis = store.recordAnalysis({ prId: legacyPr, headSha: "legacy", trigger: "comment", outcome: "ok" });
+  store.stageJobPublication(Number(queuedId), stagedAnalysis, "answer-205", "Old reply");
+  db.prepare("INSERT INTO review_notifications(pull_request_id, effect_key, payload) VALUES (?, ?, ?)")
+    .run(legacyPr, "comment:205", JSON.stringify({ ...JSON.parse(legacyPayload), kind: "ack-comment" }));
+
+  // Capture an active job before the cleanup to exercise the worker's dispatch guard too.
+  const legacyJob = store.listDueJobs(20).find(job => job.id === Number(queuedId));
+  assert.ok(legacyJob);
+  const runningId = insertJob.run(legacyPr, legacyPayload, "running").lastInsertRowid;
+  await runJob(legacyJob);
+  store.retirePendingCommentJobs();
+  await drainReviewNotifications(async () => { assert.fail("legacy ACK must never reach delivery"); });
+  assert.equal(pending("comment:205"), 0);
+  const status = (id: number | bigint) => db.prepare("SELECT status FROM review_jobs WHERE id=?").get(id)?.status;
+  assert.equal(status(queuedId), "superseded");
+  assert.equal(status(runningId), "superseded");
+  assert.equal(status(completedId), "done");
+  assert.equal(posted.has("/repos/org/repo/issues/3/comments"), false, "staged legacy reply was not published");
 
   let release!: () => void, sweepCalls = 0, independentCalls = 0;
   const wait = new Promise<void>(resolve => { release = resolve; });
