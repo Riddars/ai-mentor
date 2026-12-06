@@ -82,7 +82,7 @@ check("listing/search results alone never support full completion", () => {
 check("bounded excerpts never drop ledger metadata, selectors or IDs", () => {
   const large = createResearchState();
   for (let index = 0; index < 50; index += 1) addEvidenceRead(large, {
-    path: "records.json", kind: "json_value", selector: `/records/${index}`, content: "x".repeat(6_000), truncated: false,
+    path: "package.json", kind: "json_value", selector: `/records/${index}`, content: "x".repeat(6_000), truncated: false,
   });
   assert.equal(large.reads.length, 50);
   assert.ok(large.reads.reduce((sum, read) => sum + read.content.length, 0) <= 48_000);
@@ -101,9 +101,9 @@ check("bounded excerpts never drop ledger metadata, selectors or IDs", () => {
 
 const root = await mkdtemp(join(tmpdir(), "curator-research-state-"));
 try {
-  await writeFile(join(root, "workflow.any"), Array.from({ length: 200 }, (_, index) => `line ${index + 1}`).join("\n"));
-  await writeFile(join(root, "long.any"), Array.from({ length: 350 }, () => "z".repeat(490)).join("\n"));
-  await writeFile(join(root, "records.json"), JSON.stringify({ records: Array.from({ length: 2_000 }, (_, index) => ({ id: index, value: "v".repeat(20) })) }));
+  await writeFile(join(root, "workflow.md"), Array.from({ length: 200 }, (_, index) => `line ${index + 1}`).join("\n"));
+  await writeFile(join(root, "long.md"), Array.from({ length: 350 }, () => "z".repeat(490)).join("\n"));
+  await writeFile(join(root, "package.json"), JSON.stringify({ records: Array.from({ length: 2_000 }, (_, index) => ({ id: index, value: "v".repeat(20) })) }));
   await writeFile(join(root, "records.csv"), "id,value\n" + Array.from({ length: 50 }, (_, index) => `${index},value${index}`).join("\n"));
   await writeFile(join(root, "run.log"), Array.from({ length: 100 }, (_, index) => `event ${index + 1}`).join("\n"));
   await writeFile(join(root, "study.ipynb"), JSON.stringify({ cells: [
@@ -117,7 +117,7 @@ try {
     const result = await tools[name].execute("test", args as never);
     return result.content.map(part => part.type === "text" ? part.text : "").join("");
   };
-  const first = await call("read_file", { path: "workflow.any" });
+  const first = await call("read_file", { path: "workflow.md" });
   check("overview default is 80 actual lines with a next-range hint", () => {
     assert.ok(first.includes("[r1]"));
     assert.ok(first.includes("80\tline 80"));
@@ -126,30 +126,30 @@ try {
     assert.equal(log.research?.reads[0].from, 1);
     assert.equal(log.research?.reads[0].to, 80);
   });
-  const duplicate = await call("read_file", { path: "./workflow.any", from: 1, to: 80 });
+  const duplicate = await call("read_file", { path: "./workflow.md", from: 1, to: 80 });
   check("equivalent default/explicit reads return short references without new evidence", () => {
     assert.ok(duplicate.includes("Уже прочитано: [r1]"));
     assert.ok(!duplicate.includes("80\tline 80"));
     assert.equal(log.research?.reads.length, 1);
   });
-  const reread = await call("read_file", { path: "workflow.any", from: 1, to: 80, reason: "Restore the exact input before checking its interpretation." });
+  const reread = await call("read_file", { path: "workflow.md", from: 1, to: 80, reason: "Restore the exact input before checking its interpretation." });
   check("an explicit reason restores full text without manufacturing progress", () => {
     assert.ok(reread.includes("80\tline 80"));
     assert.equal(log.research?.reads.length, 1);
   });
-  await call("read_file", { path: "workflow.any", from: 81, to: 120 });
-  const clipped = await call("read_file", { path: "long.any", from: 1, to: 350 });
+  await call("read_file", { path: "workflow.md", from: 81, to: 120 });
+  const clipped = await call("read_file", { path: "long.md", from: 1, to: 350 });
   const clippedRead = log.research!.reads.at(-1)!;
   check("output clipping records only line numbers actually returned", () => {
     assert.ok(clippedRead.to! < 350);
     assert.equal(clippedRead.truncated, true);
     assert.ok(clipped.includes(`from=${clippedRead.to! + 1}`));
   });
-  const clippedAgain = await call("read_file", { path: "long.any", from: 1, to: 350 });
+  const clippedAgain = await call("read_file", { path: "long.md", from: 1, to: 350 });
   check("clipped requests still cache by their original request", () => assert.ok(clippedAgain.includes(`Уже прочитано: [${clippedRead.id}]`)));
-  await call("read_file", { path: "records.json" });
+  await call("read_file", { path: "package.json" });
   const summaryRead = log.research!.reads.at(-1)!;
-  await call("json_get", { path: "records.json", key: "/records/7/id" });
+  await call("json_get", { path: "package.json", key: "/records/7/id" });
   const valueRead = log.research!.reads.at(-1)!;
   check("a structured summary is distinct from a concrete selected value", () => {
     assert.equal(summaryRead.kind, "json_summary");
@@ -158,18 +158,13 @@ try {
     assert.equal(valueRead.selector, "/records/7/id");
     assert.notEqual(summaryRead.id, valueRead.id);
   });
-  await call("read_file", { path: "records.csv", from: 30, to: 45 });
-  check("data previews record the actual first 20 lines rather than requested rows", () => {
-    const data = log.research!.reads.at(-1)!;
-    assert.equal(data.kind, "data_preview");
-    assert.equal(data.from, 1);
-    assert.equal(data.to, 20);
-  });
   const beforeDenied = log.research!.reads.length;
-  await assert.rejects(call("read_file", { path: "../outside.any" }));
-  await assert.rejects(call("read_file", { path: "workflow.any", from: 20, to: 1 }));
-  await assert.rejects(call("read_file", { path: "workflow.any", reason: "again" }));
-  check("denied paths, invalid ranges and empty reread reasons add no evidence", () => assert.equal(log.research!.reads.length, beforeDenied));
+  await assert.rejects(call("read_file", { path: "records.csv", from: 30, to: 45 }), /excluded by policy/);
+  await assert.rejects(call("read_file", { path: "run.log" }), /excluded by policy/);
+  await assert.rejects(call("read_file", { path: "../outside.md" }));
+  await assert.rejects(call("read_file", { path: "workflow.md", from: 20, to: 1 }));
+  await assert.rejects(call("read_file", { path: "workflow.md", reason: "again" }));
+  check("excluded files, denied paths, invalid ranges and empty reread reasons add no evidence", () => assert.equal(log.research!.reads.length, beforeDenied));
   await call("save_review_notes", { notes: "The workflow input and output have been checked.", questions: [
     { question: "How is workflow input represented?", status: "checked", evidence: ["r1"], rationale: "The first inspected range establishes the input representation." },
     { question: "How is the output assembled?", status: "checked", evidence: ["r2"], rationale: "The following inspected range establishes output assembly separately." },
@@ -182,18 +177,10 @@ try {
     assert.ok(log.calls.some(entry => entry.tool === "save_review_notes"));
     assert.ok(log.calls.some(entry => entry.tool === "finish_overview"));
   });
-  await call("read_file", { path: "workflow.any", from: 121, to: 160 });
+  await call("read_file", { path: "workflow.md", from: 121, to: 160 });
   check("reading after finish invalidates both completion flags", () => {
     assert.equal(log.complete, false);
     assert.equal(researchComplete(log.research!), false);
-  });
-  await call("read_file", { path: "run.log" });
-  check("log previews preserve disjoint head/tail ranges without claiming the middle", () => {
-    const preview = log.research!.reads.at(-1)!;
-    assert.equal(preview.kind, "log_preview");
-    assert.equal(preview.from, undefined);
-    assert.deepEqual(preview.ranges, [{ from: 1, to: 20 }, { from: 81, to: 100 }]);
-    assert.equal(preview.truncated, true);
   });
   await call("read_file", { path: "study.ipynb" });
   check("notebook evidence uses the displayed cells representation", () => {
@@ -204,8 +191,8 @@ try {
   });
   const prLog = createToolLog();
   const prTools = Object.fromEntries(createTools(root, prLog).map(tool => [tool.name, tool]));
-  const prFirst = await prTools.read_file.execute("pr", { path: "workflow.any" } as never);
-  const prSecond = await prTools.read_file.execute("pr", { path: "workflow.any" } as never);
+  const prFirst = await prTools.read_file.execute("pr", { path: "workflow.md" } as never);
+  const prSecond = await prTools.read_file.execute("pr", { path: "workflow.md" } as never);
   check("PR mode keeps full 400-line default behavior and has no research cache", () => {
     assert.equal(prLog.research, undefined);
     assert.deepEqual(prFirst, prSecond);
@@ -258,10 +245,10 @@ try {
         { question: "How is rotation advanced over time?", rationale: "Update advances rotation using Time.deltaTime in the inspected single source line." },
         { question: "Which scene object state is modified?", rationale: "The component changes its own transform through Rotate; no external data source is referenced." },
       ] },
-    { name: "dataset", path: "measurements.csv", tool: "table_info", source: "sample_id,value,unit\na,1.5,mg\nb,2.0,mg\nc,3.5,mg",
+    { name: "data-description", path: "RESEARCH.md", tool: "read_file", source: "Each observation has sample_id, value and unit. This repository contains the protocol description only.",
       questions: [
-        { question: "What is the observation structure?", rationale: "The table exposes sample_id, numerical value and unit columns for each observation." },
-        { question: "What material is available for reproducibility?", rationale: "The inspected table contains three records and their unit; no processing pipeline is present in this repository." },
+        { question: "What is the observation structure?", rationale: "The description specifies the sample ID, numerical value and unit recorded for each observation." },
+        { question: "What material is available for reproducibility?", rationale: "The document identifies the available material as the protocol description and does not provide a processing pipeline." },
       ] },
   ]) {
     const fixtureRoot = join(root, fixture.name);
@@ -303,7 +290,7 @@ try {
   const contextRoot = join(root, "context-rebuild");
   await mkdir(contextRoot);
   for (let index = 0; index < 4; index += 1) {
-    await writeFile(join(contextRoot, `component-${index}.any`), Array.from({ length: 80 }, (_, row) => `component${index} row${row} ${"x".repeat(450)}`).join("\n"));
+    await writeFile(join(contextRoot, `component-${index}.md`), Array.from({ length: 80 }, (_, row) => `component${index} row${row} ${"x".repeat(450)}`).join("\n"));
   }
   const contextProvider = fauxProvider();
   const contextModels = createModels(); contextModels.setProvider(contextProvider.provider);
@@ -338,7 +325,7 @@ try {
   contextProvider.setResponses([
     ...Array.from({ length: 4 }, (_, index) => (context: TranscriptContext) => {
       inspectContext(context);
-      return fauxAssistantMessage(fauxToolCall("read_file", { path: `component-${index}.any` }), { stopReason: "toolUse" });
+      return fauxAssistantMessage(fauxToolCall("read_file", { path: `component-${index}.md` }), { stopReason: "toolUse" });
     }),
     context => {
       inspectContext(context);
