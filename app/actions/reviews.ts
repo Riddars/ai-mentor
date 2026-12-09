@@ -53,12 +53,12 @@ export async function restartReviewAction(
         author: pr.author,
         title: pr.title,
       },
-      "restart",
+      "panel",
     );
     revalidatePath(`/projects/${pr.projectId}`);
     return result === "queued"
       ? { ok: "Разбор поставлен в очередь." }
-      : { ok: "Последний коммит уже разобран или разбор уже идёт." };
+      : { error: "Новый разбор недоступен. Проверьте статус PR и дневной лимит." };
   } catch (error) {
     console.error("[panel] restart review failed:", error);
     return { error: "Не удалось связаться с GitHub." };

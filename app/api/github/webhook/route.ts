@@ -1,13 +1,14 @@
 import { notifyPausedPullRequest } from "@/lib/curator/inactivity";
 import { withPrLock } from "@/lib/curator/pr-lock";
-import { getConfig } from "@/lib/config";
+import { automaticPrReview, getConfig } from "@/lib/config";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken } from "@/lib/github/auth";
 import { verifySignature } from "@/lib/github/verify";
 import { CHECK_NAME, concludeCheckRun, createCheckRun } from "@/lib/github/checks";
 import { isProjectMember } from "@/lib/github/members";
 import { handlePullRequest } from "@/lib/curator/simulate";
-import { handlePullRequestClosed, startCommitReview, type ClosedPullRequest } from "@/lib/curator/review";
+import { handlePullRequestClosed, requestPullRequestReview, startCommitReview, type ClosedPullRequest } from "@/lib/curator/review";
+import { reviewCommand } from "@/lib/curator/requested-review";
 import { acknowledgePullRequest } from "@/lib/curator/acknowledgements";
 import {
   findProjectForRepository,
@@ -86,8 +87,19 @@ export async function POST(req: Request) {
     recordProjectActivity(project.id, at);
   }
 
-  // Discussion counts as project activity, but its text is outside the review workflow.
-  if (isComment) return Response.json({ ok: true });
+  if (isComment) {
+    const prNumber = payload.issue?.number, installationId = payload.installation?.id;
+    if (!automaticPrReview() && config.reviewer === "llm" && payload.action === "created" && payload.issue?.pull_request &&
+        Number.isSafeInteger(prNumber) && prNumber > 0 && Number.isSafeInteger(installationId) && installationId > 0 &&
+        payload.sender?.type !== "Bot" && reviewCommand(payload.comment?.body)) {
+      try {
+        await withPrLock({ ...project, prNumber }, () => requestPullRequestReview(project, prNumber, installationId, payload.comment));
+      } catch (error) {
+        return failed("failed to handle a review request", error);
+      }
+    }
+    return Response.json({ ok: true });
+  }
 
   const prNumber = payload.pull_request?.number ?? payload.check_run?.pull_requests?.[0]?.number ?? 0;
   return withPrLock({ owner: project.owner, repo: project.repo, prNumber }, async () => {
@@ -100,9 +112,6 @@ export async function POST(req: Request) {
     }
 
     if (isPullRequest && payload.action === "closed") {
-      // Состояние PR нужно панели (слит / закрыт без слияния); разбора здесь нет. Второй
-      // шаг закрытия замечаний: исправление окончательно только после слияния в основную ветку.
-      // A merged PR keeps its queued review — the findings still matter.
       if (payload.installation?.id === undefined) {
         return Response.json({ ok: true, ignored: "no installation" });
       }
@@ -214,7 +223,7 @@ export async function POST(req: Request) {
       } catch (error) {
         return failed("failed to handle pull_request", error);
       }
-    } else if (isRerun && config.reviewer === "llm" && payload.installation?.id !== undefined) {
+    } else if (isRerun && automaticPrReview() && config.reviewer === "llm" && payload.installation?.id !== undefined) {
       // «Re-run» у проверки в GitHub — разобрать этот коммит заново.
       const prNumber: number | undefined = payload.check_run.pull_requests?.[0]?.number;
       if (prNumber !== undefined) {

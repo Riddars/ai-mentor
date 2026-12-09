@@ -1,16 +1,18 @@
 import { checkInactiveProjects, notifyPausedPullRequest, retryPauseNotifications } from "@/lib/curator/inactivity";
 import { removeStaleAgentDirs } from "@/lib/agent/run";
-import { backupDatabase } from "@/lib/db";
+import { backupDatabase, getDb } from "@/lib/db";
 import { parseDbDate } from "@/lib/format";
-import { getConfig } from "@/lib/config";
+import { automaticPrReview, getConfig } from "@/lib/config";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken, getRepoInstallationId } from "@/lib/github/auth";
 import { isProjectMember } from "@/lib/github/members";
 import { acknowledgePullRequest, deliverAcknowledgement } from "@/lib/curator/acknowledgements";
 import { drainReviewNotifications, enqueueReviewNotification, type ReviewNotification } from "./notification-outbox";
+import { enqueueRequestedReviewStatus } from "./requested-review-status";
+import { requestedReviewLimit, supersedeUnstartedRequests } from "./requested-review";
 import { memoryGap } from "@/lib/curator/memory";
 import { recordJobEvent } from "@/lib/curator/diagnostics";
-import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal, pipelineDailyLiability, parkPipelineBudget, resumeBudgetWait, countTechnicalPipelineFailure, waitPipelineJob, wakeChangedPipelineJobs, wakeAffordablePipelineBudgetJobs } from "./pipeline-job";
+import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal, loadPipelineJob, pipelineDailyLiability, parkPipelineBudget, resumeBudgetWait, countTechnicalPipelineFailure, waitPipelineJob, wakeChangedPipelineJobs, wakeAffordablePipelineBudgetJobs } from "./pipeline-job";
 import { executeProjectAuditJob } from "./project-audit";
 import { syncProjectFindingsIssues } from "./project-findings-issue";
 import { completedAudit } from "./project-audit-store";
@@ -32,6 +34,7 @@ import {
   completeMergedSync,
   mergedSyncSince,
   getProject,
+  getPullRequest,
   getJobAttempts,
   getJobCheckRun,
   saveReviewResult,
@@ -156,7 +159,27 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
     return;
   }
   const settings = queueSettings();
-  const finishCompleted = () => finishJob(job.id, "done", stagedJobPublication(job.id)?.outcome === "partial" ? "limited" : undefined);
+  const request = job.kind === "commit" ? job.payload as ReviewParams : null;
+  const progress = (phase: "completed" | "partial" | "blocked" | "merge-queued" | "superseded" | "merge-failed" | "merge-followup" | "failed") => {
+    if (request?.requestKind) enqueueRequestedReviewStatus(job.prId, request, { phase, jobId: job.id, headSha: request.headSha });
+  };
+  const finishCompleted = () => saveReviewResult(() => {
+    const partial = stagedJobPublication(job.id)?.outcome === "partial";
+    finishJob(job.id, "done", partial ? "limited" : undefined);
+    progress(partial ? "partial" : "completed");
+  });
+  const finishFailed = (detail: string) => saveReviewResult(() => {
+    finishJob(job.id, "failed", detail);
+    if (!request?.requestKind) return;
+    const followup = getDb().prepare(`SELECT 1 FROM review_jobs WHERE pull_request_id=? AND status IN ('queued','running')
+      AND json_extract(payload,'$.requestKind')='merge'`).get(job.prId);
+    progress(request.requestKind === "merge" ? "merge-failed" : followup ? "merge-followup" : "failed");
+  });
+  if (request?.coveredByJobId && publishedCommitAnalysisOutcome(request.coveredByJobId) === "ok" &&
+      loadPipelineJob(request.coveredByJobId).reconciled !== false) {
+    finishJob(job.id, "superseded");
+    return;
+  }
   const finishOverview = (result: void | OverviewJobResult) => {
     if (result) {
       recordJobEvent(job.id, { type: "job_finished", ...result });
@@ -217,9 +240,32 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
   }
 
   if (getProject(job.projectId)?.status !== "active") {
+    if (request?.requestKind) {
+      progress("blocked");
+      rescheduleJob(job.id, { delayMs: 60_000 });
+      return;
+    }
     await concludeIfOpen(job, "Проект на паузе — разбор не выполняется.", deps);
     finishJob(job.id, "superseded", "project paused");
     return;
+  }
+
+  const deferCount = (retryAt: string) => saveReviewResult(() => {
+    const date = parseDbDate(retryAt) ?? new Date(retryAt);
+    const utc = Number.isFinite(date.getTime()) ? new Date(Math.ceil(date.getTime() / 1000) * 1000).toISOString().slice(0, 19).replace("T", " ") : null;
+    rescheduleJob(job.id, utc ? { at: utc } : { delayMs: 60 * 60_000 });
+    if (request?.requestKind) enqueueRequestedReviewStatus(job.prId, request, {
+      phase: "limit-wait", jobId: job.id, headSha: request.headSha, retryAt,
+    });
+  });
+  if (request?.requestKind === "manual" && !request.requestStartedAt) {
+    const pr = getPullRequest(job.prId);
+    if (pr?.state === "closed" || pr?.headSha !== request.headSha) {
+      supersedeUnstartedRequests(job.prId, pr?.state === "closed" ? null : pr?.headSha ?? null);
+      return;
+    }
+    const retryAt = request.coveredMergeSha ? undefined : requestedReviewLimit(job.prId);
+    if (retryAt) { deferCount(retryAt); return; }
   }
 
   if (job.note === "budget-wait" && !resumeBudgetWait(job.id, job.projectId)) {
@@ -256,6 +302,10 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
   const contextAudit = job.kind === "project_audit";
   const contextOverview = job.kind === "overview" && (job.payload as { initialMapMode?: string }).initialMapMode === "parts";
   const cacheOnly = !!overLimit && (contextReview || contextOverview || contextAudit) && hasSavedPipelineFinal(job.id, contextReview);
+  if (overLimit === NOT_REVIEWED_LIMIT && !cacheOnly && request?.requestKind) {
+    deferCount(recent.freeAt ?? new Date(Date.now() + 3600000).toISOString());
+    return;
+  }
   if (overLimit && !cacheOnly && contextReview && overLimit !== NOT_REVIEWED_LIMIT) {
     parkPipelineBudget(job.id, job.projectId, { tokens: reserve + 1, ignoreProject: asked });
     return;
@@ -270,6 +320,7 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
   }
 
   if (!markJobRunning(job.id)) return; // replaced meanwhile
+  if (request?.coveredByJobId && job.attempts === 0) progress("merge-queued");
   // Overview executors receive the current model attempt, not the stale queued snapshot.
   // PR executors retain their existing previous-attempt convention.
   if (job.kind === "overview") job = { ...job, attempts: getJobAttempts(job.id).model };
@@ -297,12 +348,13 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
       const age = Date.now() - (parseDbDate(job.createdAt)?.getTime() ?? Date.now());
       if (technicalAttempts >= 3 || (!contextReview && error.recovery === "retryable" && error.reason !== "daily_tokens" && age >= settings.retryWindowMs)) {
         await concludeIfOpen(job, `Разбор не завершён: ${error.reason}. Подробности сохранены руководителю.`, deps);
-        finishJob(job.id, "failed", error.reason);
-        await deps.reportFailure(job).catch(e => console.error("[queue] failed to report pipeline failure", e));
+        finishFailed(error.reason);
+        if (!request?.requestKind) await deps.reportFailure(job).catch(e => console.error("[queue] failed to report pipeline failure", e));
       } else {
         await concludeIfOpen(job, error.recovery === "blocked" ? `Разбор ожидает настройки сервиса: ${error.reason}. Сотруднику не нужно создавать новый PR.` : `Сервис временно недоступен (${error.reason}). Повторим автоматически.`, deps);
         const waitMinutes = error.reason === "daily_tokens" ? 60 : contextReview ? 2 ** Math.max(0, technicalAttempts - 1) : Math.min(2 ** Math.min(job.attempts, 5), 30);
         waitPipelineJob(job.id, error, waitMinutes * 60000);
+        if (error.recovery === "blocked") progress("blocked");
       }
       return;
     }
@@ -312,6 +364,13 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
       return;
     }
     if (error instanceof StaleReviewError) {
+      if (request?.requestKind) {
+        saveReviewResult(() => {
+          finishJob(job.id, "superseded");
+          progress("superseded");
+        });
+        return;
+      }
       try {
         await startCommitReview(job.payload as ReviewParams, "restart");
       } catch {
@@ -323,7 +382,8 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
         const { owner, repo, installationId, prNumber } = job.payload as ReviewParams;
         if (checkRunId !== null && !job.checkConcluded) enqueueReviewNotification(job.prId, {
           owner, repo, installationId, prNumber, kind: "check", checkRunId,
-          conclusion: "neutral", summary: "Заменён новым коммитом — разбирается последний.",
+          conclusion: "neutral", summary: automaticPrReview() ? "Заменён новым коммитом — разбирается последний."
+            : "Пришёл новый коммит. Чтобы проверить текущую версию, напишите `/review` в PR.",
         });
         finishJob(job.id, "superseded");
       });
@@ -344,9 +404,9 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
       if (job.kind === "commit" && job.checkRunId !== null && !job.checkConcluded && !checkUpdated) {
         queueFailedCheckConclusion(job.id);
       } else {
-        finishJob(job.id, "failed", message);
+        finishFailed(message);
       }
-      await deps.reportFailure(job).catch((reportError) => {
+      if (!request?.requestKind) await deps.reportFailure(job).catch((reportError) => {
         console.error(`[queue] failed to report failure of job ${job.id}:`, reportError);
       });
       return;

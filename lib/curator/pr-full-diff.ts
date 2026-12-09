@@ -14,8 +14,10 @@ export interface DiffChange { oldMode: string; newMode: string; oldBlob: string;
 interface DiffLine { from: number; to: number; oldLine: number | null; newLine: number | null; operation: string }
 export interface DiffSource extends ContextSource { change: DiffChange; lines: DiffLine[]; hunks: number[]; omittedReason?: string }
 export interface FullFile { path: string; revision: string; blob: string; mode: string; bytes: Buffer }
-export interface ReviewRepository {
+export interface ReviewSnapshot {
   base: string; head: string; mergeBase: string;
+}
+export interface ReviewRepository extends ReviewSnapshot {
   changes: DiffChange[]; sources: DiffSource[];
   readFile(path: string, revision: "head" | "base"): Promise<FullFile | null>;
 }
@@ -322,26 +324,85 @@ export async function openReviewRepository(directory: string, base: string, head
       return { path, revision: sha, blob, mode, bytes: await git(["cat-file", "blob", blob], { maxBytes: 50 * 1024 * 1024 }) };
     } };
 }
-/** Immutable Git objects, no checkout, no repository code or attribute filters executed. */
-export async function withReviewRepository<T>(params: ReviewParams, consume: (repository: ReviewRepository) => Promise<T>, budget?: ExecutionBudget): Promise<T> {
-  if (budget && budget.remainingMs <= 0) throw new ExecutionBudgetError("deadline");
+type SnapshotTarget = Pick<ReviewParams, "owner" | "repo" | "installationId" | "prNumber" | "headSha">;
+type PrRevisions = { base: { sha?: string }; head: { sha?: string } };
+type MergeMetadata = { merge_commit_sha?: string | null; commits?: number };
+type GitCommand = (args: string[]) => Promise<Buffer>;
+
+function snapshotRepoPath(params: SnapshotTarget) {
   if (!/^[A-Za-z0-9_.-]+$/.test(params.owner) || !/^[A-Za-z0-9_.-]+$/.test(params.repo) || !SHA.test(params.headSha)) throw new Error("Invalid repository target");
-  const token = await getInstallationToken(params.installationId);
-  const signal = budget ? AbortSignal.timeout(Math.max(1, budget.remainingMs)) : undefined;
-  const pr = await githubRequest<{ base: { sha: string }; head: { sha: string } }>(`/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`, { token, signal });
-  if (pr.head.sha !== params.headSha || !SHA.test(pr.base.sha)) throw new Error("superseded: PR revisions changed");
+  return `/repos/${params.owner}/${params.repo}`;
+}
+
+async function loadPrSnapshot(params: SnapshotTarget, token: string, pr?: PrRevisions, signal?: AbortSignal): Promise<ReviewSnapshot> {
+  const path = snapshotRepoPath(params);
+  const source = pr ?? await githubRequest<PrRevisions>(`${path}/pulls/${params.prNumber}`, { token, signal });
+  const base = source.base.sha, head = params.headSha;
+  if (source.head.sha !== head || !base || !SHA.test(base)) throw new Error("superseded: PR revisions changed");
   // Only consume merge_base_commit from compare, never its capped files/patch list.
-  // https://docs.github.com/en/rest/commits/commits#compare-two-commits
-  const comparison = await githubRequest<{ merge_base_commit: { sha: string } }>(`/repos/${params.owner}/${params.repo}/compare/${pr.base.sha}...${params.headSha}?per_page=1`, { token, signal });
+  const comparison = await githubRequest<{ merge_base_commit: { sha: string } }>(`${path}/compare/${base}...${head}?per_page=1`, { token, signal });
   const mergeBase = await snapshotStep("merge-base", () => {
     const revision = comparison.merge_base_commit?.sha;
     if (!revision || !SHA.test(revision)) throw new Error("incomplete_snapshot: unavailable merge base");
     return revision;
   });
+  return { base, mergeBase, head };
+}
+
+export async function captureReviewSnapshot(params: SnapshotTarget, pr?: PrRevisions): Promise<ReviewSnapshot> {
+  return loadPrSnapshot(params, await getInstallationToken(params.installationId), pr);
+}
+
+/** GitHub returns the landing tip for all three merge methods. Linear rebases can land several commits. */
+export async function resolveLandingBase(head: string, sourceHead: string, commitCount: number | undefined, fetchParents: (sha: string) => Promise<string[]>,
+  introducedByPr: (sha: string) => Promise<boolean>): Promise<string> {
+  const parents = await fetchParents(head);
+  if ((parents.length === 2 && parents[1] === sourceHead) || (parents.length === 1 && commitCount === 1)) return parents[0];
+  if (parents.length !== 1 || !await introducedByPr(head)) throw new Error("merge base could not be established for the merged PR");
+  let base = parents[0];
+  for (let count = 1; await introducedByPr(base); count++) {
+    // A rebase cannot introduce more commits than the source PR contains.
+    if (count >= (commitCount ?? 100)) throw new Error("merge base exceeds the known merged PR length");
+    const predecessor = await fetchParents(base);
+    if (predecessor.length !== 1) throw new Error("merge base has an unexpected first-parent chain");
+    base = predecessor[0];
+  }
+  return base;
+}
+
+async function loadMergedSnapshot(params: SnapshotTarget & { mergedCommitSha?: string }, token: string, pr?: MergeMetadata, signal?: AbortSignal): Promise<ReviewSnapshot> {
+  const path = snapshotRepoPath(params);
+  const data = pr ?? await githubRequest<MergeMetadata>(`${path}/pulls/${params.prNumber}`, { token, signal });
+  const head = params.mergedCommitSha ?? data.merge_commit_sha;
+  if (!head || !SHA.test(head) || data.merge_commit_sha && data.merge_commit_sha !== head) throw new Error("incomplete_snapshot: invalid merged revision");
+  let base: string;
+  try {
+    base = await resolveLandingBase(head, params.headSha, data.commits, async sha => {
+      const commit = await githubRequest<{ parents: Array<{ sha: string }> }>(`${path}/git/commits/${sha}`, { token, signal });
+      const parents = commit.parents.map(parent => parent.sha);
+      if (!parents.every(parent => SHA.test(parent))) throw new Error("Invalid landing commit parent");
+      return parents;
+    }, async sha => {
+      const pulls = await githubRequest<Array<{ number: number; merged_at?: string | null }>>(`${path}/commits/${sha}/pulls`, { token, signal });
+      return pulls.some(pull => pull.number === params.prNumber && !!pull.merged_at);
+    });
+  } catch {
+    throw Object.assign(new Error("merged_snapshot_unverified"), { reason: "merged_snapshot_unverified", snapshotStage: "merge-base", snapshotDetail: "missing-merge-base" });
+  }
+  return { base, mergeBase: base, head };
+}
+
+export async function captureMergedReviewSnapshot(params: SnapshotTarget & { mergedCommitSha?: string }, pr?: MergeMetadata): Promise<ReviewSnapshot> {
+  return loadMergedSnapshot(params, await getInstallationToken(params.installationId), pr, AbortSignal.timeout(20000));
+}
+
+async function withSnapshotGit<T>(params: SnapshotTarget, token: string, revisions: string[],
+  consume: (directory: string, env: Record<string, string>, git: GitCommand) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!revisions.every(revision => SHA.test(revision))) throw new Error("Invalid revision");
   const directory = await mkdtemp(join(tmpdir(), "curator-pr-git-"));
   try {
     const command = (args: string[], env?: Record<string, string | undefined>) => safeGit(directory, args, { env,
-      timeoutMs: Math.min(180000, budget?.remainingMs ?? 180000), signal: budget ? AbortSignal.timeout(Math.max(1, budget.remainingMs)) : undefined });
+      timeoutMs: 180000, signal });
     await snapshotStep("prepare", () => command(["init", "--bare", "--template=", directory]));
     const env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
       GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic " + Buffer.from("x-access-token:" + token).toString("base64") };
@@ -351,7 +412,33 @@ export async function withReviewRepository<T>(params: ReviewParams, consume: (re
       await command(["config", "remote.origin.partialclonefilter", "blob:none"]);
     });
     await snapshotStep("fetch", () => command(["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "origin",
-      pr.base.sha, params.headSha, mergeBase], env));
-    return await consume(await openReviewRepository(directory, pr.base.sha, params.headSha, env, mergeBase, budget));
+      ...new Set(revisions)], env));
+    return await consume(directory, env, args => command(args, env));
   } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+export async function reviewSnapshotCovers(params: SnapshotTarget, previous: ReviewSnapshot, merged: ReviewSnapshot): Promise<boolean> {
+  if (previous.mergeBase === merged.mergeBase && previous.head === merged.head) return true;
+  snapshotRepoPath(params);
+  const token = await getInstallationToken(params.installationId);
+  const signal = AbortSignal.timeout(20000);
+  return withSnapshotGit(params, token, [previous.mergeBase, previous.head, merged.mergeBase, merged.head], async (_directory, _env, git) => {
+    // Compare every changed path, mode and exact blob, including files excluded from model context.
+    const inventory = (snapshot: ReviewSnapshot) => git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-abbrev", "--raw", "-z",
+      snapshot.mergeBase, snapshot.head, "--"]);
+    return (await inventory(previous)).equals(await inventory(merged));
+  }, signal);
+}
+
+/** Immutable Git objects, no checkout, no repository code or attribute filters executed. */
+export async function withReviewRepository<T>(params: ReviewParams, consume: (repository: ReviewRepository) => Promise<T>, budget?: ExecutionBudget): Promise<T> {
+  if (budget && budget.remainingMs <= 0) throw new ExecutionBudgetError("deadline");
+  snapshotRepoPath(params);
+  const token = await getInstallationToken(params.installationId);
+  const signal = budget ? AbortSignal.timeout(Math.max(1, budget.remainingMs)) : undefined;
+  const snapshot = params.snapshot ?? (params.mergedCommitSha ? await loadMergedSnapshot(params, token, undefined, signal) : await loadPrSnapshot(params, token, undefined, signal));
+  if (snapshot.head !== (params.mergedCommitSha ?? params.headSha)) throw new Error("Invalid snapshot revision");
+  const { base, head, mergeBase } = snapshot;
+  return withSnapshotGit(params, token, [base, head, mergeBase], async (directory, env) =>
+    consume(await openReviewRepository(directory, base, head, env, mergeBase, budget)), signal);
 }

@@ -20,26 +20,30 @@ export async function postIssueComment(params: {
 // The marker is stable across webhook redelivery and process restarts.
 const pending = new Map<string, Promise<boolean>>();
 
-export async function findIssueComment(params: {
+export async function findIssueCommentRecord(params: {
   owner: string;
   repo: string;
   issueNumber: number;
   installationId: number;
   key: string;
-}): Promise<string | null> {
+}): Promise<{ id: number; body: string } | null> {
   const marker = `<!-- ai-curator-once:${params.key} -->`;
   const token = await getInstallationToken(params.installationId);
   for (let page = 1; ; page++) {
-    const comments = await githubRequest<Array<{ body: string | null; user: { type: string } | null; performed_via_github_app?: { id: number } | null }>>(
+    const comments = await githubRequest<Array<{ id: number; body: string | null; user: { type: string } | null; performed_via_github_app?: { id: number } | null }>>(
       `/repos/${params.owner}/${params.repo}/issues/${params.issueNumber}/comments?per_page=100&page=${page}`,
       { token },
     );
     const match = comments.find((comment) => comment.user?.type === "Bot" &&
       String(comment.performed_via_github_app?.id) === getConfig().appId && (comment.body?.includes(marker) ||
         (/^ai-curator-review-\d+-\d+$/.test(params.key) && comment.body?.includes(`<!-- ${params.key} -->`))));
-    if (match) return match.body;
+    if (match?.body) return { id: match.id, body: match.body };
     if (comments.length < 100) return null;
   }
+}
+
+export async function findIssueComment(params: Parameters<typeof findIssueCommentRecord>[0]): Promise<string | null> {
+  return (await findIssueCommentRecord(params))?.body ?? null;
 }
 
 export async function issueCommentExists(params: Parameters<typeof findIssueComment>[0]): Promise<boolean> {

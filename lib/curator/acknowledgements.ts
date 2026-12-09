@@ -1,9 +1,11 @@
+import { automaticPrReview } from "@/lib/config";
 import { getDb } from "@/lib/db";
 import { getInstallationToken } from "@/lib/github/auth";
 import { githubRequest } from "@/lib/github/api";
 import { postIssueCommentOnce } from "@/lib/github/comments";
 import { getProjectByRepo, isPullRequestAcknowledged, markPullRequestAcknowledged, upsertPullRequest } from "@/lib/curator/store";
 import { enqueueReviewNotification, type ReviewNotification } from "./notification-outbox";
+import { deliverRequestedReviewStatus } from "./requested-review-status";
 
 type Acknowledgement = Exclude<ReviewNotification, { kind: "check" }>;
 type PrDestination = Omit<Extract<Acknowledgement, { kind: "ack-pr" }>, "kind">;
@@ -16,6 +18,7 @@ export async function acknowledgePullRequest({ owner, repo, installationId, prNu
 }
 
 export async function deliverAcknowledgement(effect: Acknowledgement, prId: number): Promise<void> {
+  if (effect.kind === "request-status") return deliverRequestedReviewStatus(effect, prId);
   const shouldPost = () => !isPullRequestAcknowledged(prId) && !getDb().prepare(`SELECT 1 FROM review_jobs
     WHERE pull_request_id=? AND kind='commit' AND (published_analysis_id IS NOT NULL OR status IN ('done','failed'))
     LIMIT 1`).get(prId);
@@ -26,11 +29,14 @@ export async function deliverAcknowledgement(effect: Acknowledgement, prId: numb
   );
   // A late opening event must not tell people to wait in an already merged PR.
   if (pr.state !== "open") return;
+  const pullRequestMessage = automaticPrReview()
+    ? "ИИ-куратор получил pull request и начал проверку. Рекомендуем дождаться результата перед слиянием. Если PR уже будет слит, ревью появится здесь."
+    : "Когда изменения будут готовы, напишите `/review` в этом PR. Если слить PR без ревью, я проверю изменения после слияния.";
   const sent = await postIssueCommentOnce({
     ...effect,
     issueNumber: effect.prNumber,
     key: `pr-${effect.prNumber}`,
-    body: "ИИ-куратор получил pull request и начал проверку. Рекомендуем дождаться результата перед слиянием. Если PR уже будет слит, ревью появится здесь.",
+    body: pullRequestMessage,
     shouldPost,
   });
   if (sent) markPullRequestAcknowledged(prId);

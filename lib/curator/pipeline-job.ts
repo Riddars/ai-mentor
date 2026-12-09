@@ -3,9 +3,12 @@ import { ExecutionBudget, ExecutionBudgetError, type ExecutionBudgetSnapshot } f
 import { hashText } from "./context-parts";
 import { recordJobEvent } from "./diagnostics";
 import { initialMapPrompt, prContextPrompt, prContextVerifyPrompt, projectAuditPrompt, projectAuditVerifyPrompt } from "./prompts";
-import { recentTokens } from "./store";
+import { recentTokens, saveReviewResult } from "./store";
 import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
 import { dailyTokenLimits } from "./token-limits";
+import { startRequestedModel } from "./requested-review";
+import { enqueueRequestedReviewStatus } from "./requested-review-status";
+import type { ReviewParams } from "./review";
 
 export const CONTEXT_PIPELINE_VERSION = "context-v3.9";
 // Earlier PR checkpoints can contain discussion text in the input or derived results.
@@ -28,6 +31,7 @@ export interface PipelineJobState {
   recovery?: "retryable" | "blocked" | "terminal";
   delivery?: "pending" | "delivered" | "not_applicable";
   reason?: string;
+  reconciled?: boolean;
   configuration?: string;
   budgetRequest?: { tokens: number; ignoreProject: boolean };
   technicalAttempts?: number;
@@ -52,7 +56,9 @@ export function durablePipelineBudget(jobId: number, maxTokens: number, timeoutM
     spent: previous?.spent, toolCalls: previous?.toolCalls, outputChars: previous?.outputChars,
     unknownTokens: (previous?.unknownTokens ?? 0) + interrupted.reduce((sum, call) => sum + (call.reservedTokens ?? 0), 0),
     calls: previous?.calls.map(c => c.status === "started" ? { ...c, status: "unknown", completionReason: "interrupted", usageSource: "unknown" } : c),
-    beforeCall(call) { admitPipelineDailyCall(jobId, call.reservedTokens ?? 0); },
+    beforeCall(call) {
+      startRequestedModel(jobId, () => admitPipelineDailyCall(jobId, call.reservedTokens ?? 0));
+    },
     onCall(call) { persist(); recordJobEvent(jobId, { type: "llm_call_accounting", ...call }); },
   });
   persist();
@@ -100,10 +106,17 @@ export function parkPipelineBudget(jobId: number, projectId: number, requirement
   const now = Math.floor(Date.now() / 1000);
   // An admission can also be denied by an in-flight reservation that settles early.
   // Never poll the review executor itself just to check that reservation.
-  const wake = request ? pipelineBudgetWake(projectId, request.tokens, request.ignoreProject, now) : now + 3600;
-  return !!getDb().prepare(`UPDATE review_jobs SET status='queued', note='budget-wait', last_error=NULL,
-    run_after=datetime(?, 'unixepoch'), updated_at=datetime('now') WHERE id=? AND status IN ('queued', 'running')`)
-    .run(wake, jobId).changes;
+  const db = getDb();
+  const row = db.prepare("SELECT pull_request_id AS prId,payload FROM review_jobs WHERE id=?").get(jobId);
+  const params = JSON.parse(String(row?.payload ?? "{}")) as ReviewParams;
+  const wake = request ? pipelineBudgetWake(projectId, request.tokens, request.ignoreProject, now, params.requestKind === "manual" && !params.coveredMergeSha) : now + 3600;
+  return saveReviewResult(() => {
+    const updated = db.prepare(`UPDATE review_jobs SET status='queued', note='budget-wait', last_error=NULL,
+      run_after=datetime(?, 'unixepoch'), updated_at=datetime('now') WHERE id=? AND status IN ('queued', 'running')`).run(wake, jobId);
+    if (updated.changes && params.requestKind) enqueueRequestedReviewStatus(Number(row?.prId), params,
+      { phase: "budget", jobId, headSha: params.headSha, retryAt: new Date(wake * 1000).toISOString() });
+    return !!updated.changes;
+  });
 }
 
 export function countTechnicalPipelineFailure(jobId: number, reason: string): number {
@@ -152,11 +165,14 @@ export function pipelineDailyLiability(projectId: number | null, now = Math.floo
 }
 /** Synchronous before-start admission: reserve this request, not an entire 950k cap for a tiny PR. */
 export function admitPipelineDailyCall(jobId: number, requestTokens: number, ignoreProject = false): void {
-  const row = getDb().prepare("SELECT pr.project_id AS project FROM review_jobs j JOIN pull_requests pr ON pr.id=j.pull_request_id WHERE j.id=?").get(jobId);
+  const row = getDb().prepare(`SELECT pr.project_id AS project,json_extract(j.payload,'$.requestKind')='manual'
+    AND json_extract(j.payload,'$.coveredMergeSha') IS NULL AS manual
+    FROM review_jobs j JOIN pull_requests pr ON pr.id=j.pull_request_id WHERE j.id=?`).get(jobId);
   if (!row) throw new Error("Pipeline job no longer exists");
   const { dailyTokens: total, projectDailyTokens: project } = dailyTokenLimits();
-  if (total > 0 && requestTokens > total || !ignoreProject && project > 0 && requestTokens > project) throw new ExecutionBudgetError("daily_capacity");
-  if (!pipelineBudgetFits(Number(row.project), requestTokens, ignoreProject, Math.floor(Date.now() / 1000))) {
+  const manual = !!row.manual;
+  if (total > 0 && requestTokens > total || !ignoreProject && project > 0 && requestTokens > projectBudget(project, manual)) throw new ExecutionBudgetError("daily_capacity");
+  if (!pipelineBudgetFits(Number(row.project), requestTokens, ignoreProject, Math.floor(Date.now() / 1000), manual)) {
     patchPipelineJob(jobId, { budgetRequest: { tokens: requestTokens, ignoreProject } });
     throw new ExecutionBudgetError("daily_tokens");
   }
@@ -178,22 +194,28 @@ export function wakeAffordablePipelineBudgetJobs(): number {
 
 export function resumeBudgetWait(jobId: number, projectId: number): boolean {
   const request = loadPipelineJob(jobId).budgetRequest;
-  return !request || pipelineBudgetFits(projectId, request.tokens, request.ignoreProject, Math.floor(Date.now() / 1000));
+  const row = getDb().prepare(`SELECT json_extract(payload,'$.requestKind')='manual'
+    AND json_extract(payload,'$.coveredMergeSha') IS NULL AS manual FROM review_jobs WHERE id=?`).get(jobId);
+  return !request || pipelineBudgetFits(projectId, request.tokens, request.ignoreProject, Math.floor(Date.now() / 1000), !!row?.manual);
 }
 
-function pipelineBudgetFits(projectId: number, tokens: number, ignoreProject: boolean, at: number): boolean {
+function projectBudget(limit: number, manual: boolean): number {
+  return manual ? limit - Math.floor(limit / 4) : limit;
+}
+
+function pipelineBudgetFits(projectId: number, tokens: number, ignoreProject: boolean, at: number, manual: boolean): boolean {
   const { dailyTokens: total, projectDailyTokens: project } = dailyTokenLimits();
   return !(total > 0 && recentTokens(null, at) + pipelineDailyLiability(null, at) + tokens > total ||
-    !ignoreProject && project > 0 && recentTokens(projectId, at) + pipelineDailyLiability(projectId, at) + tokens > project);
+    !ignoreProject && project > 0 && recentTokens(projectId, at) + pipelineDailyLiability(projectId, at) + tokens > projectBudget(project, manual));
 }
 
 /** First second when the known rolling charges and reservations no longer block a call. */
-export function pipelineBudgetWake(projectId: number, tokens: number, ignoreProject: boolean, now: number): number {
+export function pipelineBudgetWake(projectId: number, tokens: number, ignoreProject: boolean, now: number, manual = false): number {
   let lo = now + 1, hi = now + DAY_SECONDS + 1;
   // The projection has no new charges. On each later admission the actual budget is checked again.
   while (lo < hi) {
     const mid = Math.floor((lo + hi) / 2);
-    if (pipelineBudgetFits(projectId, tokens, ignoreProject, mid)) hi = mid;
+    if (pipelineBudgetFits(projectId, tokens, ignoreProject, mid, manual)) hi = mid;
     else lo = mid + 1;
   }
   return lo;

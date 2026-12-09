@@ -3,12 +3,16 @@ import { collectFullReviewContext } from "./context";
 import { recordJobEvent, saveAnalysisDiagnostics } from "./diagnostics";
 import { runPrPipeline, type PrPipelineResult } from "./pr-pipeline";
 import { sqlitePipelineStore } from "./pipeline-store";
-import { withReviewRepository } from "./pr-full-diff";
+import { captureReviewSnapshot, withReviewRepository } from "./pr-full-diff";
 import { durablePipelineBudget, loadPipelineJob, patchPipelineJob, pipelineConfigurationFingerprint, pipelineFailure, PipelineWaitError, PR_CONTEXT_INPUT_VERSION, prCheckpointScope } from "./pipeline-job";
 import { confirmMergedFixes, renderComment, afterReviewReconciliation, StaleReviewError, type ReviewOutcome, type ReviewParams, type ReviewRunContext } from "./review";
 import { applyReconciliation, getPullRequest, loadOpenFindings, recordAnalysis, saveReviewResult } from "./store";
 import type { PrPipelineOptions } from "./pr-pipeline";
 import { automaticallyRetryExecution } from "@/lib/llm/execution";
+import { getInstallationToken } from "@/lib/github/auth";
+import { githubRequest } from "@/lib/github/api";
+import { withPrLock } from "./pr-lock";
+import type { ClosedPullRequest } from "./review";
 
 export interface ContextReviewDependencies {
   targets: Awaited<ReturnType<typeof import("@/lib/agent/pr-targets.mts")["configuredPrTargets"]>>;
@@ -63,6 +67,7 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
         store: sqlitePipelineStore(prCheckpointScope(jobId, revisions), jobId),
         capabilityKey: configuration, onEvent: event => { recordJobEvent(jobId, event); execution.persist(); } });
       const issues = result.diagnostics.issues as Array<{ reason: string; retryable: boolean }>;
+      if (params.requestKind && issues.some(i => i.reason === "superseded")) throw new StaleReviewError();
       if (issues.some(i => i.retryable || automaticallyRetryExecution(i.reason))) throw new PipelineWaitError(issues.find(i => i.retryable || automaticallyRetryExecution(i.reason))!.reason, "retryable");
       const blocked = issues.find(i => ["token_limit", "invalid_format", "output_limit", "daily_capacity", "model_configuration", "configuration_error", "provider_http"].includes(i.reason));
       if (blocked) throw new PipelineWaitError(blocked.reason, "blocked");
@@ -70,13 +75,41 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
     }, budget);
     if (!result || !input) throw new Error("Missing PR pipeline result");
     const completed = result, captured = input;
+    if (params.requestKind) return await withPrLock(params, async () => {
+      const live = await githubRequest<ClosedPullRequest>(`/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`, {
+        token: await getInstallationToken(params.installationId),
+      });
+      const row = getDb().prepare("SELECT json_extract(payload,'$.coveredMergeSha') AS sha FROM review_jobs WHERE id=?").get(jobId);
+      const landing = params.mergedCommitSha ?? row?.sha;
+      const fixesFinal = typeof landing === "string" && live.merged && live.merge_commit_sha === landing && live.base.ref === live.base.repo.default_branch;
+      const newerCommit = live.head.sha !== params.headSha;
+      const pinned = loadPipelineJob(jobId).revisions;
+      const stillOpen = live.state === "open" && !newerCommit && (live.base.sha === pinned?.base ||
+        (await captureReviewSnapshot(params, live)).mergeBase === pinned?.mergeBase);
+      const fixes = fixesFinal ? await confirmMergedFixes(params, loadOpenFindings(prId).filter(f =>
+        completed.result.findings.some(c => c.priorId === f.id && c.status === "closed")), params.headSha, live) : undefined;
+      return saveReviewResult(() => {
+        const outcome = completed.quality === "complete" ? "ok" : "partial";
+        const analysisId = record(outcome)!;
+        const { statusChanges, kept } = stillOpen || fixesFinal ? applyReconciliation(prId, analysisId, completed.result, {
+          allowedPriorIds: new Set(captured.prior.map(f => f.id)), reopenableIds: new Set(captured.dismissed.map(f => f.id)),
+          allowNew: true, changed: completed.changed, fixesFinal, finalFixIds: fixes,
+          branch: params.headRef, branchFindingsOnly: !fixesFinal,
+        }) : { statusChanges: [], kept: [] };
+        if (fixesFinal) afterReviewReconciliation(params, prId, true, kept);
+        const report: ReviewOutcome = { analysisId, outcome, summary: completed.result.summary, statusChanges, kept, newerCommit,
+          comment: renderComment(completed.result, statusChanges, { kept }) };
+        patchPipelineJob(jobId, { quality: completed.quality, recovery: "terminal", delivery: "pending", reconciled: stillOpen || fixesFinal,
+          reason: outcome === "ok" ? "completed" : "limited" });
+        context.stage?.(report);
+        return report;
+      });
+    });
     const capturedPr = getPullRequest(prId);
     const fixesFinal = context.fixesFinal?.() ?? false;
     const finalFixIds = fixesFinal ? await confirmMergedFixes(params, loadOpenFindings(prId).filter(f =>
       completed.result.findings.some(c => c.priorId === f.id && c.status === "closed")), params.headSha) : undefined;
     // The final network validation follows merge-fix lookups too; no await remains before apply.
-    const { githubRequest } = await import("@/lib/github/api");
-    const { getInstallationToken } = await import("@/lib/github/auth");
     const current = await githubRequest<{ head: { sha: string }; base: { sha: string }; state?: string; merged?: boolean }>(
       `/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`, { token: await getInstallationToken(params.installationId) });
     if (current.head.sha !== params.headSha || current.state === "closed" && !current.merged) throw new StaleReviewError();

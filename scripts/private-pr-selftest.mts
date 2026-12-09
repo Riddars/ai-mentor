@@ -10,7 +10,7 @@ const dir = mkdtempSync(join(tmpdir(), "private-pr-test-"));
 const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "pem", type: "pkcs8" });
 Object.assign(process.env, { DATABASE_PATH: join(dir, "db"), GITHUB_APP_ID: "1", GITHUB_WEBHOOK_SECRET: "test",
   GITHUB_APP_PRIVATE_KEY_BASE64: Buffer.from(key).toString("base64"), CURATOR_REVIEWER: "llm",
-  REVIEW_MODE: "diff", LLM_PROVIDER: "openai", OPENAI_API_KEY: "test", LLM_MODEL: "fixture" });
+  PR_REVIEW_TRIGGER: "automatic", REVIEW_MODE: "diff", LLM_PROVIDER: "openai", OPENAI_API_KEY: "test", LLM_MODEL: "fixture" });
 delete process.env.GITHUB_APP_PRIVATE_KEY_PATH;
 delete process.env.LLM_FALLBACK_PROVIDER;
 const { POST } = await import("@/app/api/github/webhook/route");

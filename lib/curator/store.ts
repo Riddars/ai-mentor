@@ -1437,6 +1437,7 @@ export interface ReconcileOptions {
   changed: ChangedLines;
   /** Head branch of the PR, kept with new findings for display. */
   branch?: string | null;
+  branchFindingsOnly?: boolean;
   /**
    * Dismissed findings given to the model: it may only reopen them, and not those a person
    * dismissed; any other answer about them is ignored.
@@ -1494,6 +1495,7 @@ export function applyReconciliation(
        recommendation = COALESCE(@recommendation, recommendation),
        status = @status,
        resolved_by_pr_id = CASE WHEN @status IN ('pending', 'closed') THEN @prId ELSE NULL END,
+       scope = CASE WHEN @promote AND pull_request_id=@prId THEN 'project' ELSE scope END,
        last_analysis_id = @analysisId, updated_at = datetime('now')
      WHERE id = @id`,
   );
@@ -1526,7 +1528,7 @@ export function applyReconciliation(
         const dismissed = getDismissed.get({ id: f.priorId, prId }) as { title: string; actor: string | null } | undefined;
         if (dismissed && dismissed.actor === null && f.status === "reopened") {
           const change = { findingId: f.priorId, oldStatus: "dismissed" as const, newStatus: "reopened" as const, reason: f.reason ?? null };
-          updateFinding.run({ id: f.priorId, prId, analysisId, status: "reopened", ...text });
+          updateFinding.run({ id: f.priorId, prId, analysisId, status: "reopened", promote: Number(!!options.fixesFinal), ...text });
           insertHistory.run({ ...change, analysisId });
           statusChanges.push({ ...change, title: dismissed.title });
         }
@@ -1552,7 +1554,7 @@ export function applyReconciliation(
           severity: f.severity ?? null,
           title: f.title,
           verify: f.verify ?? null,
-          scope: findingScope(f.locations ?? [], options.changed, options.fixesFinal ?? false),
+          scope: options.branchFindingsOnly ? "branch" : findingScope(f.locations ?? [], options.changed, options.fixesFinal ?? false),
           branch: options.branch ?? null,
           ...text,
         }) as { id: number };
@@ -1593,7 +1595,7 @@ export function applyReconciliation(
       }
       const status: FindingStatus =
         f.status === "closed" ? (options.fixesFinal ? "closed" : "pending") : f.status;
-      updateFinding.run({ id: findingId, prId, analysisId, status, ...text });
+      updateFinding.run({ id: findingId, prId, analysisId, status, promote: Number(!!options.fixesFinal), ...text });
       if (prior.status !== status) {
         insertHistory.run({
           findingId,
@@ -1692,7 +1694,10 @@ export function recordPullRequestClosed(prId: number, outcome: CloseOutcome, ver
     }
     if (outcome === "merged-default") {
       db.prepare(
-        "UPDATE findings SET scope = 'project' WHERE pull_request_id = @prId AND scope = 'branch'",
+        `UPDATE findings SET scope = 'project' WHERE pull_request_id = @prId AND scope = 'branch'
+         AND NOT EXISTS (SELECT 1 FROM analyses a JOIN review_jobs j ON j.id=json_extract(a.diagnostics_json,'$.jobId')
+           WHERE a.id=findings.last_analysis_id AND json_extract(j.payload,'$.requestKind')='manual'
+           AND json_extract(j.payload,'$.coveredMergeSha') IS NULL)`,
       ).run({ prId });
     }
     db.exec("COMMIT");
@@ -1939,14 +1944,16 @@ function supersedeCommitJobsLocked(prId: number, onSupersededCheck?: (checkRunId
       .prepare(
         `SELECT check_run_id AS id FROM review_jobs WHERE pull_request_id = @prId
            AND kind = 'commit' AND status = 'queued' AND check_concluded = 0
-           AND check_run_id IS NOT NULL AND publication_key IS NULL AND COALESCE(note, '') != 'check-retry'`,
+           AND check_run_id IS NOT NULL AND publication_key IS NULL AND COALESCE(note, '') != 'check-retry'
+           AND json_extract(payload,'$.requestKind') IS NULL`,
       )
       .all({ prId }) as Array<{ id: number }>
   ).map((r) => r.id);
   for (const id of ids) onSupersededCheck?.(id);
   db.prepare(
     `UPDATE review_jobs SET status = 'superseded', updated_at = datetime('now')
-     WHERE pull_request_id = @prId AND kind = 'commit' AND status = 'queued' AND publication_key IS NULL AND COALESCE(note, '') != 'check-retry'`,
+     WHERE pull_request_id = @prId AND kind = 'commit' AND status = 'queued' AND publication_key IS NULL AND COALESCE(note, '') != 'check-retry'
+     AND json_extract(payload,'$.requestKind') IS NULL`,
   ).run({ prId });
   return ids;
 }
@@ -2014,10 +2021,14 @@ export function listDueJobs(limit: number): ReviewJob[] {
     .prepare(
       `${JOB_SELECT}
        WHERE j.status = 'queued' AND j.run_after <= datetime('now') AND COALESCE(j.note,'') != 'pipeline-blocked'
+         AND NOT EXISTS (SELECT 1 FROM review_jobs cover WHERE cover.id=json_extract(j.payload,'$.coveredByJobId')
+           AND cover.status IN ('queued','running') AND COALESCE(cover.note,'') != 'pipeline-blocked')
          AND pr.project_id NOT IN (
            SELECT p2.project_id FROM review_jobs j2
            JOIN pull_requests p2 ON p2.id = j2.pull_request_id WHERE j2.status = 'running')
-       ORDER BY j.kind IN ('overview','project_audit'), j.run_after, j.id`,
+       ORDER BY j.kind IN ('overview','project_audit'),
+         CASE WHEN json_extract(j.payload,'$.requestKind')='merge' OR json_extract(j.payload,'$.coveredMergeSha') IS NOT NULL
+           THEN 0 ELSE 1 END, j.run_after, j.id`,
     )
     .all() as unknown as RawJob[];
   const seen = new Set<number>();

@@ -130,3 +130,8 @@ export function getConfig(): Config {
   };
   return cached;
 }
+
+/** Rollback switch for the earlier automatic-on-push workflow. */
+export function automaticPrReview(): boolean {
+  return process.env.PR_REVIEW_TRIGGER === "automatic";
+}

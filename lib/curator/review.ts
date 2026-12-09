@@ -10,7 +10,11 @@ import { concludeCheckRun, createCheckRun } from "@/lib/github/checks";
 import { findIssueComment, postIssueCommentOnce } from "@/lib/github/comments";
 import { chat, type ChatMessage, type ChatResult } from "@/lib/llm/chat";
 import { addSpend, emptySpend, mergeSpend, type Spend } from "@/lib/llm/spend";
-import { getConfig, reviewMode } from "@/lib/config";
+import { getDb } from "@/lib/db";
+import { automaticPrReview, getConfig, reviewMode } from "@/lib/config";
+import { captureMergedReviewSnapshot, captureReviewSnapshot, reviewSnapshotCovers, type ReviewSnapshot } from "./pr-full-diff";
+import { enqueueSnapshotReview, requestedReviewLimit, snapshotCandidates, supersedeUnstartedRequests } from "./requested-review";
+import { enqueueRequestedReviewStatus } from "./requested-review-status";
 import { AgentProcessError, agentModel, withAgentRun } from "@/lib/agent/run";
 import { collectReviewContext } from "@/lib/curator/context";
 import { isProjectMember } from "@/lib/github/members";
@@ -43,6 +47,7 @@ import {
   latestCommitAnalysisOutcome,
   latestCommitAnalysis,
   recordAnalysis,
+  recordEventOnce,
   recordPullRequestClosed,
   saveReviewResult,
   stageJobPublication,
@@ -77,6 +82,13 @@ export interface ReviewParams {
   headRef?: string | null;
   /** The PR is merged into the repository's default branch. */
   mergedIntoDefault?: boolean;
+  requestKind?: "manual" | "merge";
+  requestStartedAt?: number;
+  snapshot?: ReviewSnapshot;
+  mergedCommitSha?: string;
+  coveredMergeSha?: string;
+  coveredByJobId?: number;
+  prBody?: string | null;
 }
 
 const COMMENT_MARKER = "🤖 **AI Curator**";
@@ -296,6 +308,7 @@ export interface ReviewOutcome {
   summary: string;
   statusChanges: StatusChange[];
   kept: KeptFinding[];
+  newerCommit?: boolean;
 }
 
 export interface ReviewRunContext {
@@ -320,7 +333,6 @@ async function runReview(
 ): Promise<ReviewOutcome> {
   let selectedMode: string | undefined;
   if (context.jobId !== undefined) {
-    const { getDb } = await import("@/lib/db");
     const row = getDb().prepare("SELECT json_extract(payload,'$.reviewMode') AS mode FROM review_jobs WHERE id=?").get(context.jobId);
     const mode = typeof row?.mode === "string" ? row.mode : reviewMode();
     selectedMode = mode;
@@ -612,17 +624,52 @@ export function queueSettings() {
 }
 
 /** Where a commit review request comes from. */
-export type ReviewSource = "webhook" | "sync" | "rerun" | "restart" | "merge";
+export type ReviewSource = "webhook" | "sync" | "rerun" | "restart" | "merge" | "panel";
 
 /** Current head and state of a PR on GitHub — the source of truth outside webhooks. */
 async function fetchLivePullRequest(
-  params: ReviewParams,
+  params: Pick<ReviewParams, "owner" | "repo" | "prNumber" | "installationId">,
 ): Promise<ClosedPullRequest> {
   const token = await getInstallationToken(params.installationId);
   return githubRequest<ClosedPullRequest>(
     `/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`,
     { token },
   );
+}
+
+export async function requestPullRequestReview(
+  project: { id: number; owner: string; repo: string }, prNumber: number, installationId: number,
+  comment: { id: number; user?: { login?: string; type?: string }; author_association?: string },
+): Promise<void> {
+  if (!Number.isSafeInteger(comment.id) || comment.id <= 0 || !comment.user?.login || comment.user.type === "Bot") return;
+  const destination = { owner: project.owner, repo: project.repo, prNumber, installationId };
+  const eventKey = `review-command:${comment.id}`;
+  if (getDb().prepare("SELECT 1 FROM github_events WHERE delivery_id=?").get(eventKey)) return;
+  if (!await isProjectMember({ ...destination, login: comment.user.login, association: comment.author_association })) return;
+  const live = await fetchLivePullRequest(destination);
+  const prId = upsertPullRequest(project.id, prNumber, {
+    author: live.user?.login, title: live.title, headSha: live.head.sha, headRef: live.head.ref, baseRef: live.base.ref,
+    state: live.state === "open" ? "open" : live.merged ? "merged" : "closed",
+    mergedIntoDefault: live.merged && live.base.ref === live.base.repo.default_branch,
+  });
+  const unavailable = getProjectByRepo(project.owner, project.repo)?.status !== "active" ? "paused"
+    : live.merged ? "merged" : live.state !== "open" ? "closed" : live.draft ? "draft" : undefined;
+  const headSha = live.head.sha;
+  if (!unavailable && !headSha) throw new Error("Review request has no PR head");
+  if (!unavailable && headSha) supersedeUnstartedRequests(prId, headSha);
+  const snapshot = !unavailable && headSha ? await captureReviewSnapshot({ ...destination, headSha }, live) : undefined;
+  const duplicate = snapshot && headSha ? snapshotCandidates(prId, headSha).find(job =>
+    job.snapshot?.mergeBase === snapshot.mergeBase) : undefined;
+  const retryAt = !unavailable && !duplicate ? requestedReviewLimit(prId) : undefined;
+  saveReviewResult(() => {
+    if (!recordEventOnce(eventKey, "issue_comment", "review")) return;
+    if (unavailable) enqueueRequestedReviewStatus(prId, destination, { phase: "unavailable", commentId: comment.id, reason: unavailable });
+    else if (duplicate) enqueueRequestedReviewStatus(prId, destination, { phase: "duplicate", commentId: comment.id,
+      headSha: headSha!, jobId: duplicate.id, reviewKey: duplicate.status === "done" ? duplicate.key ?? undefined : undefined });
+    else if (retryAt) enqueueRequestedReviewStatus(prId, destination, { phase: "limit", commentId: comment.id, retryAt });
+    else enqueueSnapshotReview(prId, { ...destination, headSha: headSha!, headRef: live.head.ref, baseRef: live.base.ref,
+      author: live.user?.login, title: live.title, requestKind: "manual", snapshot, prBody: live.body ?? null });
+  });
 }
 
 /**
@@ -643,10 +690,46 @@ async function startCommitReviewLocked(
   params: ReviewParams,
   source: ReviewSource,
 ): Promise<"queued" | "skipped"> {
+  if (!automaticPrReview() && source !== "merge") {
+    if (source === "panel") {
+      const live = await fetchLivePullRequest(params);
+      if (!live.head.sha || live.draft || (!live.merged && live.state !== "open")) return "skipped";
+      const mergedIntoDefault = live.merged && live.base.ref === live.base.repo.default_branch;
+      const current = { ...params, headSha: live.head.sha, headRef: live.head.ref, baseRef: live.base.ref, prBody: live.body ?? null,
+        state: live.merged ? "merged" as const : "open" as const, mergedIntoDefault };
+      const prId = persistPrContext(current);
+      if (mergedIntoDefault && live.merge_commit_sha) {
+        const merge = live.merge_commit_sha;
+        const db = getDb();
+        const prior = db.prepare(`SELECT id,status FROM review_jobs WHERE pull_request_id=? AND kind='commit'
+          AND json_extract(payload,'$.mergedCommitSha')=? ORDER BY id DESC LIMIT 1`).get(prId, merge);
+        if (prior?.status === "failed") {
+          saveReviewResult(() => enqueueSnapshotReview(prId, { ...current, requestKind: "merge", mergedCommitSha: merge }));
+          return "queued";
+        }
+        return "skipped";
+      }
+      if (live.merged || requestedReviewLimit(prId)) return "skipped";
+      const snapshot = await captureReviewSnapshot(current, live);
+      if (snapshotCandidates(prId, current.headSha).some(job => job.snapshot?.mergeBase === snapshot.mergeBase)) return "skipped";
+      saveReviewResult(() => enqueueSnapshotReview(prId, { ...current, requestKind: "manual", snapshot }));
+      return "queued";
+    }
+    if (source === "webhook" || source === "sync") {
+      if (source === "sync") {
+        const live = await fetchLivePullRequest(params);
+        if (live.state !== "open" || live.head.sha !== params.headSha) return "skipped";
+        params = { ...params, headRef: live.head.ref, baseRef: live.base.ref };
+      }
+      const prId = persistPrContext(params);
+      supersedeUnstartedRequests(prId, getPullRequest(prId)?.headSha ?? null);
+    }
+    return "skipped";
+  }
   if (source !== "webhook" && source !== "merge") {
     const live = await fetchLivePullRequest(params);
     if (!live.head.sha || (source !== "restart" && live.head.sha !== params.headSha)) return "skipped";
-    if (live.state !== "open" && !(source === "restart" && live.merged)) return "skipped";
+    if (live.state !== "open" && !((source === "restart" || source === "panel") && live.merged)) return "skipped";
     params = { ...params, headSha: live.head.sha, state: live.merged ? "merged" : "open",
       headRef: live.head.ref, baseRef: live.base.ref,
       mergedIntoDefault: live.merged && live.base.ref === live.base.repo.default_branch };
@@ -743,10 +826,50 @@ export interface ClosedPullRequest {
   author_association?: string;
   draft?: boolean;
   title?: string | null;
+  body?: string | null;
   user?: { login: string } | null;
   head: { ref: string; sha?: string };
-  base: { ref: string; repo: { default_branch: string; private?: boolean } };
+  base: { sha?: string; ref: string; repo: { default_branch: string; private?: boolean } };
   merge_commit_sha?: string | null;
+  commits?: number;
+}
+
+async function ensureMergedReview(prId: number, params: ReviewParams, data: ClosedPullRequest): Promise<void> {
+  const db = getDb(), merge = data.merge_commit_sha;
+  if (!merge) throw new Error("Merged pull request has no merge commit");
+  const existing = db.prepare(`SELECT 1 FROM review_jobs WHERE pull_request_id=? AND kind='commit'
+    AND (json_extract(payload,'$.mergedCommitSha')=? OR json_extract(payload,'$.coveredMergeSha')=?)`).get(prId, merge, merge);
+  if (existing) return;
+  const canReuse = (job: ReturnType<typeof snapshotCandidates>[number]) => job.reconciled !== 0 &&
+    (job.status === "done" ? job.outcome === "ok" : job.requestKind === "manual" || job.status === "queued");
+  const candidates = snapshotCandidates(prId, params.headSha).filter(job => job.snapshot && canReuse(job));
+  let snapshot: ReviewSnapshot | undefined;
+  try {
+    if (candidates.length) {
+      snapshot = await captureMergedReviewSnapshot(params, data);
+      for (const candidate of candidates) {
+        if (!await reviewSnapshotCovers(params, candidate.snapshot!, snapshot)) continue;
+        const covered = saveReviewResult(() => {
+          const current = snapshotCandidates(prId, params.headSha).find(job => job.id === candidate.id);
+          if (!current || !canReuse(current)) return false;
+          db.prepare(`UPDATE review_jobs SET payload=json_set(payload,'$.coveredMergeSha',?),
+            run_after=CASE WHEN status='queued' AND note='budget-wait' THEN datetime('now') ELSE run_after END WHERE id=?`)
+            .run(merge, current.id);
+          if (!current.requestKind && current.status === "queued") db.prepare(`UPDATE review_jobs
+            SET payload=json_set(payload,'$.requestKind','manual','$.snapshot',json(?),'$.reviewMode','context') WHERE id=?`)
+            .run(JSON.stringify(current.snapshot), current.id);
+          if (current.status !== "done") enqueueSnapshotReview(prId, {
+            ...params, requestKind: "merge", mergedCommitSha: merge, snapshot, coveredByJobId: current.id,
+          });
+          return true;
+        });
+        if (covered) return;
+      }
+    }
+  } catch (error) {
+    console.warn(`[curator] could not reuse review for merged PR #${params.prNumber}:`, error instanceof Error ? error.message : error);
+  }
+  saveReviewResult(() => enqueueSnapshotReview(prId, { ...params, requestKind: "merge", mergedCommitSha: merge, snapshot }));
 }
 
 /** The PR reached the main branch: queue the overview its review asked for, if any. */
@@ -793,6 +916,16 @@ async function handlePullRequestClosedLocked(
     headRef: data.head.ref,
     mergedIntoDefault,
   });
+  if (!automaticPrReview()) {
+    if (mergedIntoDefault && data.head.sha && !data.draft && getConfig().reviewer === "llm" &&
+        getProjectByRepo(project.owner, project.repo)?.status === "active" &&
+        await isProjectMember({ ...project, installationId, login: data.user?.login, association: data.author_association })) {
+      await ensureMergedReview(prId, { ...project, prNumber: number, installationId, headSha: data.head.sha,
+        headRef: data.head.ref, baseRef: data.base.ref, author: data.user?.login, title: data.title,
+        state: "merged", mergedIntoDefault: true, prBody: data.body ?? null }, data);
+    }
+    supersedeUnstartedRequests(prId, data.merged ? data.head.sha ?? null : null);
+  }
   const pending = pendingPrFixes(prId);
   const confirmed = mergedIntoDefault && data.head.sha
     ? await confirmMergedFixes({ owner: project.owner, repo: project.repo, prNumber: number, installationId },
@@ -814,6 +947,7 @@ async function handlePullRequestClosedLocked(
     }
   }
   if (data.merged) {
+    if (!automaticPrReview()) return;
     if (!data.head.sha || data.draft || getConfig().reviewer !== "llm") return;
     if (getProjectByRepo(project.owner, project.repo)?.status !== "active") return;
     const member = await isProjectMember({
@@ -851,12 +985,12 @@ export class CheckUpdateError extends Error {
 /** Equal Git blobs are conservative evidence that the reviewed fix survived merging.
  * Unavailable or changed evidence needs a main-branch overview instead of closing a finding. */
 export async function confirmMergedFixes(
-  params: Pick<ReviewParams, "owner" | "repo" | "prNumber" | "installationId">,
+  params: Pick<ReviewParams, "owner" | "repo" | "prNumber" | "installationId" | "mergedCommitSha">,
   findings: PriorFinding[], headSha: string, live?: ClosedPullRequest,
 ): Promise<Set<number>> {
   const confirmed = new Set<number>();
   if (findings.length === 0) return confirmed;
-  const pr = live ?? await fetchLivePullRequest({ ...params, headSha });
+  const pr = live ?? await fetchLivePullRequest(params);
   if (!pr.merged || pr.head.sha !== headSha || pr.base.ref !== pr.base.repo.default_branch || !pr.merge_commit_sha) return confirmed;
   const token = await getInstallationToken(params.installationId);
   const branchPath = `/repos/${params.owner}/${params.repo}/branches/${encodeURIComponent(pr.base.repo.default_branch)}`;
@@ -879,8 +1013,9 @@ export async function confirmMergedFixes(
     if (finding.locations.length === 0 || finding.locations.some((l) => l.kind !== "file")) continue;
     let same = true;
     for (const path of new Set(finding.locations.map((l) => l.target))) {
-      const [before, after, current] = await Promise.all([
-        blob(path, headSha), blob(path, pr.merge_commit_sha), blob(path, observedMain),
+    const [before, after, current] = await Promise.all([
+      blob(path, params.mergedCommitSha === pr.merge_commit_sha ? pr.merge_commit_sha : headSha),
+      blob(path, pr.merge_commit_sha), blob(path, observedMain),
       ]);
       if (!before || before !== after || before !== current) { same = false; break; }
     }
@@ -948,17 +1083,22 @@ export async function executeCommitJob(
       stageJobPublication(jobId, analysis.id, `review-${jobId}`, legacy);
     }
   }
-  if (!stagedJobPublication(jobId) && !isCurrent()) throw new StaleReviewError();
+  if (!stagedJobPublication(jobId) && !params.requestKind && !isCurrent()) throw new StaleReviewError();
   const stage = (result: ReviewOutcome) => {
     const project = getProjectByRepo(params.owner, params.repo);
     const issue = project && (result.outcome === "ok" || result.outcome === "partial") ? projectFindingsIssueNumber(project.id) : null;
-    const body = issue === null ? result.comment : `${result.comment.trimEnd()}\n\n[Открытые замечания проекта](https://github.com/${params.owner}/${params.repo}/issues/${issue})`;
+    const current = getPullRequest(prId);
+    const version = params.requestKind === "merge" ? `\n\nКоммит слияния \`${params.mergedCommitSha?.slice(0, 7)}\`.`
+      : params.requestKind === "manual" ? `\n\nПроверено до \`${params.headSha.slice(0, 7)}\`.` + (result.newerCommit || current?.headSha !== params.headSha
+        ? ` Более свежие коммиты не проверены.${current?.state === "open" ? " Для проверки текущей версии напишите `/review`." : ""}` : "") : "";
+    const partial = params.requestKind && result.outcome === "partial" ? "\n\nРазбор частичный." : "";
+    const body = result.comment.trimEnd() + partial + version + (issue === null ? "" : `\n\n[Открытые замечания проекта](https://github.com/${params.owner}/${params.repo}/issues/${issue})`);
     stageJobPublication(jobId, result.analysisId, `review-${jobId}`, body);
   };
   if (!stagedJobPublication(jobId)) {
     await runReview(params, prId, {
-      isCurrent,
-      validateCurrent: () => validateReviewHead(params, prId),
+      isCurrent: params.requestKind ? undefined : isCurrent,
+      validateCurrent: params.requestKind ? undefined : () => validateReviewHead(params, prId),
       fixesFinal: () => getPullRequest(prId)?.mergedIntoDefault ?? false,
       stage,
       attempt,

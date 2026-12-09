@@ -328,13 +328,14 @@ export async function collectFullReviewContext(params: ReviewParams, prId: numbe
     if (!file) return null;
     try { return new TextDecoder("utf-8", { fatal: true }).decode(file.bytes); } catch { return null; }
   };
-  const research = await document("RESEARCH.md"), plan = await document("PLAN.md"), pr = await fetchPullRequest(params);
+  const research = await document("RESEARCH.md"), plan = await document("PLAN.md");
+  const prBody = params.prBody === undefined ? (await fetchPullRequest(params)).body : params.prBody;
   const prior = loadOpenFindings(prId), dismissed = loadDismissedFindings(prId);
   const files = repository.changes.map(c => c.newPath);
   const notes = getProjectNotes(getPullRequest(prId)!.projectId);
   const shownPrior = selectPriorFindings(prior, params.prNumber), shownDismissed = selectDismissedFindings(dismissed, new Set(files));
   const prompt = buildReviewPrompt({ prNumber: params.prNumber, prior: shownPrior, dismissed: shownDismissed,
-    notes: notes?.body ?? null, notesByPerson: notes?.actor != null, research, plan, prBody: pr.body,
+    notes: notes?.body ?? null, notesByPerson: notes?.actor != null, research, plan, prBody,
     changes: "Полный diff или назначенная часть будет добавлена отдельно; отсутствие patch здесь не означает отсутствия изменений." }) +
     `\nСправочный список прежних замечаний: ${shownPrior.length}/${prior.length}; снятых: ${shownDismissed.length}/${dismissed.length}. ` +
     "Полная отдельная сверка прежних замечаний выполняется программой. Не дублируй известные замечания новыми.";

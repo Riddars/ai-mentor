@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 const folder = mkdtempSync(join(tmpdir(), "curator-notification-"));
 const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
-Object.assign(process.env, { DATABASE_PATH: join(folder, "test.db"), CURATOR_REVIEWER: "llm", LLM_PROVIDER: "openai",
+Object.assign(process.env, { DATABASE_PATH: join(folder, "test.db"), CURATOR_REVIEWER: "llm", LLM_PROVIDER: "openai", PR_REVIEW_TRIGGER: "automatic",
   GITHUB_APP_ID: "1", GITHUB_WEBHOOK_SECRET: "fixture", GITHUB_APP_PRIVATE_KEY_BASE64: Buffer.from(key).toString("base64"),
 });
 delete process.env.GITHUB_APP_PRIVATE_KEY_PATH;
@@ -16,6 +16,7 @@ const { getDb } = await import("@/lib/db");
 const store = await import("@/lib/curator/store");
 const { acknowledgePullRequest } = await import("@/lib/curator/acknowledgements");
 const { drainReviewNotifications } = await import("@/lib/curator/notification-outbox");
+const { enqueueRequestedReviewStatus } = await import("@/lib/curator/requested-review-status");
 const { startCommitReview } = await import("@/lib/curator/review");
 const { backgroundReviewTask, runJob, deliverReviewNotification } = await import("@/lib/curator/worker");
 const db = getDb(), project = store.createProjectManual("org", "repo");
@@ -40,7 +41,8 @@ globalThis.fetch = async (input, init) => {
   }
   if (/\/issues\/\d+\/comments$/.test(path)) {
     const comments = posted.get(path) ?? [];
-    if (init?.method !== "POST") return Response.json(comments.map(body => ({ body, user: { type: "Bot" }, performed_via_github_app: { id: 1 } })));
+    if (init?.method !== "POST") return Response.json(comments.map((body, index) => ({ id: index + 1001, body,
+      user: { type: "Bot" }, performed_via_github_app: { id: 1 } })));
     comments.push(JSON.parse(String(init.body)).body);
     posted.set(path, comments);
     if (path.endsWith("/issues/2/comments") && lostPost) {
@@ -48,6 +50,10 @@ globalThis.fetch = async (input, init) => {
       throw new Error("ACK response lost after GitHub accepted comment");
     }
     return Response.json({ id: comments.length });
+  }
+  if (path === "/repos/org/repo/issues/comments/1001" && init?.method === "PATCH") {
+    posted.get("/repos/org/repo/issues/5/comments")![0] = JSON.parse(String(init.body)).body;
+    return Response.json({ id: 1001 });
   }
   throw new Error("Network outside mocks: " + path);
 };
@@ -123,6 +129,40 @@ try {
   assert.equal(status(runningId), "superseded");
   assert.equal(status(completedId), "done");
   assert.equal(posted.has("/repos/org/repo/issues/3/comments"), false, "staged legacy reply was not published");
+  const statusPr = store.upsertPullRequest(project, 5, { state: "open" });
+  const statusDestination = { ...dest, prNumber: 5 };
+  const job = { jobId: 300, headSha: "123456789" };
+  const progress = () => posted.get("/repos/org/repo/issues/5/comments") ?? [];
+  enqueueRequestedReviewStatus(statusPr, statusDestination, { ...job, phase: "queued" });
+  await drain();
+  assert.match(progress()[0], /поставлен в очередь/);
+  enqueueRequestedReviewStatus(statusPr, statusDestination, { ...job, phase: "budget", retryAt: "2099-12-10 08:41:00" });
+  await drainReviewNotifications(async (effect, prId) => {
+    enqueueRequestedReviewStatus(statusPr, statusDestination, { ...job, phase: "budget", retryAt: "2099-12-10 08:55:00" });
+    await deliverReviewNotification(effect, prId);
+  });
+  assert.equal(pending("request-job:300"), 1, "a revised retry survives acknowledgement of the old delivery");
+  await drain();
+  assert.equal(progress().length, 1);
+  assert.match(progress()[0], /10 декабря в 11:55 МСК/);
+  enqueueRequestedReviewStatus(statusPr, statusDestination, { ...job, phase: "started" });
+  await drain();
+  assert.match(progress()[0], /1234567.*начался/);
+  enqueueRequestedReviewStatus(statusPr, statusDestination, { ...job, phase: "completed" });
+  await drain();
+  assert.equal(progress().length, 1);
+  assert.match(progress()[0], /Разбор завершён/);
+  const limit = { phase: "limit" as const, commentId: 301, retryAt: "2099-12-10T11:20:00Z" };
+  enqueueRequestedReviewStatus(statusPr, statusDestination, limit);
+  enqueueRequestedReviewStatus(statusPr, statusDestination, limit);
+  await drain();
+  assert.equal(progress().length, 2);
+  assert.match(progress()[1], /5 ручных .*10 декабря после 14:20 МСК/);
+
+  delete process.env.PR_REVIEW_TRIGGER;
+  await acknowledgePullRequest({ ...dest, prNumber: 4 });
+  await drain();
+  assert.match(posted.get("/repos/org/repo/issues/4/comments")?.[0] ?? "", /напишите `\/review`.*после слияния/);
 
   let release!: () => void, sweepCalls = 0, independentCalls = 0;
   const wait = new Promise<void>(resolve => { release = resolve; });
@@ -133,7 +173,7 @@ try {
   assert.equal(sweepCalls, 1);
   assert.equal(independentCalls, 1, "a stuck GitHub sweep does not block unrelated maintenance");
   release();
-  console.log("ok notifications: independent ACK/check retries, marker dedup, stale ACK suppression, optional check creation and guarded maintenance");
+  console.log("ok notifications: ACK/check retries, status edits, marker dedup, stale ACK suppression and guarded maintenance");
 } finally {
   db.close(); rmSync(folder, { recursive: true, force: true, maxRetries: 3 });
 }
