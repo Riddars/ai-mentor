@@ -109,6 +109,19 @@ try {
   delete process.env.TOKENS_BUDGET_RESET_AT;
   delete process.env.TOKENS_PER_PROJECT_DAY;
 
+  const displayProject = store.createProjectManual("org", "display-reset");
+  const displayPr = store.upsertPullRequest(displayProject, 1, { headSha: sha, state: "open" });
+  const startOfDay = Number(db.prepare("select unixepoch('now','localtime','start of day','utc') as midnight").get()?.midnight);
+  for (const [seconds, tokens] of [[-60, 10], [10, 20], [40, 30]]) {
+    const id = store.recordAnalysis({ prId: displayPr, headSha: sha, trigger: "commit", outcome: "ok", tokensIn: tokens });
+    db.prepare("update analyses set created_at=datetime(?, 'unixepoch') where id=?").run(startOfDay + seconds, id);
+  }
+  const viewReset = startOfDay + 30;
+  assert.deepEqual(store.usageByDay(7, undefined, displayProject, viewReset).map(day => day.commit), [10, 30]);
+  assert.equal(store.usageByKind(7, undefined, displayProject, viewReset).find(row => row.kind === "commit")?.tokens, 40);
+  assert.equal(store.usageByProject(7, undefined, viewReset).find(row => row.id === displayProject)?.tokens, 40);
+  assert.equal(store.usageByKind(7, undefined, displayProject).find(row => row.kind === "commit")?.tokens, 60);
+
   const technical = createJob(project, 3);
   for (let i = 0; i < 3; i++) {
     db.prepare("UPDATE review_jobs SET run_after=datetime('now') WHERE id=?").run(technical.jobId);

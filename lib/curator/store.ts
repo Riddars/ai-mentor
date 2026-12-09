@@ -983,6 +983,8 @@ export type WorkKind = "commit" | "comment" | "overview" | "project_audit";
 export const WORK_KINDS: readonly WorkKind[] = ["commit", "comment", "overview", "project_audit"];
 
 const TOKENS = "COALESCE(a.tokens_in, 0) + COALESCE(a.tokens_out, 0)";
+const USAGE_DAY_RESET = `(@resetAt IS NULL OR date(a.created_at, 'localtime') <> date(@resetAt, 'unixepoch', 'localtime')
+  OR a.created_at > datetime(@resetAt, 'unixepoch'))`;
 
 /** Tokens of each kind of work, by the analysis trigger (quoted: COMMIT is an SQL keyword). */
 const TOKENS_BY_KIND = WORK_KINDS.map(
@@ -990,13 +992,14 @@ const TOKENS_BY_KIND = WORK_KINDS.map(
 ).join(", ");
 
 /** Analyses in the viewer's scope, optionally of one project, over the last `days` local days. */
-function usageFilter(days: number, supervisorId?: string, projectId?: number) {
+function usageFilter(days: number, supervisorId?: string, projectId?: number, resetAt?: number) {
   const s = scope(supervisorId);
   return {
     where: `pr.project_id IN (${s.projectIds})
          AND (@projectId IS NULL OR pr.project_id = @projectId)
-         AND date(a.created_at, 'localtime') > date('now', 'localtime', @since)`,
-    params: { ...s.params, projectId: projectId ?? null, since: `-${days} days` },
+         AND date(a.created_at, 'localtime') > date('now', 'localtime', @since)
+         AND ${USAGE_DAY_RESET}`,
+    params: { ...s.params, projectId: projectId ?? null, since: `-${days} days`, resetAt: resetAt ?? null },
   };
 }
 
@@ -1007,8 +1010,8 @@ export interface DayUsage extends Record<WorkKind, number> {
 }
 
 /** Usage per local day over the last `days` days (oldest first, days without runs left out). */
-export function usageByDay(days: number, supervisorId?: string, projectId?: number): DayUsage[] {
-  const f = usageFilter(days, supervisorId, projectId);
+export function usageByDay(days: number, supervisorId?: string, projectId?: number, resetAt?: number): DayUsage[] {
+  const f = usageFilter(days, supervisorId, projectId, resetAt);
   return getDb()
     .prepare(
       `SELECT date(a.created_at, 'localtime') AS day, SUM(CASE WHEN ${REVIEW_ATTEMPT} THEN 1 ELSE 0 END) AS runs, ${TOKENS_BY_KIND}
@@ -1028,8 +1031,8 @@ export interface KindUsage {
 }
 
 /** Usage per kind of work over the last `days` days; every kind is listed. */
-export function usageByKind(days: number, supervisorId?: string, projectId?: number): KindUsage[] {
-  const f = usageFilter(days, supervisorId, projectId);
+export function usageByKind(days: number, supervisorId?: string, projectId?: number, resetAt?: number): KindUsage[] {
+  const f = usageFilter(days, supervisorId, projectId, resetAt);
   const rows = getDb()
     .prepare(
       `SELECT a.trigger AS kind, SUM(CASE WHEN ${REVIEW_ATTEMPT} THEN 1 ELSE 0 END) AS runs,
@@ -1056,12 +1059,12 @@ export interface ProjectUsage extends Record<WorkKind, number> {
   /** Commits whose check was concluded without a review: daily limit or token budget. */
   notReviewed: number;
   tokens: number;
-  /** Tokens in the last 24 hours, compared with the project's daily budget. */
+  /** Tokens in the active budget window. */
   dayTokens: number;
 }
 
 /** Per-project usage and activity over the last `days` days. */
-export function usageByProject(days: number, supervisorId?: string): ProjectUsage[] {
+export function usageByProject(days: number, supervisorId?: string, resetAt?: number): ProjectUsage[] {
   const s = scope(supervisorId);
   const kinds = WORK_KINDS.map((k) => `COALESCE(a."${k}", 0) AS "${k}"`).join(", ");
   return getDb()
@@ -1077,9 +1080,9 @@ export function usageByProject(days: number, supervisorId?: string): ProjectUsag
                 SUM(CASE WHEN ${REVIEW_ATTEMPT} AND a.outcome IN ('error', 'parse_error') THEN 1 ELSE 0 END) AS failures,
                 ${TOKENS_BY_KIND},
                 SUM(${TOKENS}) AS tokens,
-                SUM(CASE WHEN a.created_at > datetime('now', '-1 day') THEN ${TOKENS} ELSE 0 END) AS dayTokens
+                SUM(CASE WHEN a.created_at > datetime(@budgetStart, 'unixepoch') THEN ${TOKENS} ELSE 0 END) AS dayTokens
          FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
-         WHERE date(a.created_at, 'localtime') > date('now', 'localtime', @since)
+         WHERE date(a.created_at, 'localtime') > date('now', 'localtime', @since) AND ${USAGE_DAY_RESET}
          GROUP BY pr.project_id
        ) a ON a.project_id = p.id
        LEFT JOIN (
@@ -1092,7 +1095,7 @@ export function usageByProject(days: number, supervisorId?: string): ProjectUsag
        WHERE p.id IN (${s.projectIds})
        ORDER BY tokens DESC, p.name, p.repo`,
     )
-    .all({ ...s.params, since: `-${days} days` }) as unknown as ProjectUsage[];
+    .all({ ...s.params, since: `-${days} days`, resetAt: resetAt ?? null, budgetStart: tokenBudgetWindow().start }) as unknown as ProjectUsage[];
 }
 
 /** Remember the comment actually published to the pull request for an analysis. */

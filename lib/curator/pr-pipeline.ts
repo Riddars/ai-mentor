@@ -45,27 +45,74 @@ export interface PrPipelineResult {
 }
 const obj = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
-export function decodePrPart(raw: string, allowed: Set<string>, bounds = DEFAULT_BOUNDS): PartAnswer | null {
+function parsePrPart(raw: string, allowed: Set<string>, bounds: DescriptionBounds): { answer: PartAnswer | null; errors: string[] } {
+  let value: unknown;
   try {
-    const value = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, "")) as Record<string, unknown>;
-    if (!obj(value) || !nonempty(value.summary) || value.summary.length > bounds.summary || !nonempty(value.changes) || value.changes.length > bounds.changes ||
-      !Array.isArray(value.unresolved) || value.unresolved.length > 20 || !value.unresolved.every(nonempty) || !Array.isArray(value.findings) ||
-      !(value.refresh_overview === null || (typeof value.refresh_overview === "string" && value.refresh_overview.length <= 500))) return null;
-    const candidates: Candidate[] = [];
-    for (const item of value.findings) {
-      if (!obj(item) || item.prior_id !== null || item.status !== "open" ||
-        !["title", "description", "evidence", "impact", "recommendation", "verify", "root_cause"].every(k => nonempty(item[k]) && (item[k] as string).length <= 4000) ||
-        !FINDING_AREAS.includes(item.area as FindingArea) || !SEVERITIES.includes(item.severity as Severity) ||
-        !Array.isArray(item.source_ids) || !item.source_ids.length || !item.source_ids.every(id => typeof id === "string" && allowed.has(id)) ||
-        !Array.isArray(item.locations) || !item.locations.length || !item.locations.every(location => obj(location) &&
-          LOCATION_KINDS.includes(location.kind as typeof LOCATION_KINDS[number]) && nonempty(location.target) && (location.detail === null || typeof location.detail === "string"))) return null;
-      candidates.push({ sourceIds: item.source_ids as string[], rootCause: item.root_cause as string,
-        finding: { priorId: null, status: "open", title: item.title as string, area: item.area as FindingArea, severity: item.severity as Severity,
-          description: item.description as string, evidence: item.evidence as string, impact: item.impact as string,
-          recommendation: item.recommendation as string, verify: item.verify as string, locations: item.locations as FindingLocation[] } });
+    value = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""));
+  } catch {
+    return { answer: null, errors: ["Ответ не читается как JSON. Верни один JSON-объект."] };
+  }
+  if (!obj(value)) return { answer: null, errors: ["Корень ответа должен быть JSON-объектом."] };
+
+  const errors: string[] = [];
+  const text = (path: string, field: unknown, max: number) => {
+    if (!nonempty(field)) errors.push(`${path}: обязательная непустая строка.`);
+    else if (field.length > max) errors.push(`${path}: ${field.length} символов, допустимо до ${max}.`);
+  };
+  const choice = (path: string, field: unknown, values: readonly string[]) => {
+    if (typeof field === "string" && values.includes(field)) return;
+    const shown = typeof field === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(field) ? `получено «${field}»` : "недопустимое значение";
+    errors.push(`${path}: ${shown}. Допустимые значения: ${values.join(", ")}.`);
+  };
+  text("summary", value.summary, bounds.summary);
+  text("changes", value.changes, bounds.changes);
+  if (!Array.isArray(value.unresolved) || value.unresolved.length > 20 || !value.unresolved.every(nonempty)) {
+    errors.push("unresolved: массив из не более чем 20 непустых строк.");
+  }
+  if (value.refresh_overview !== null && (typeof value.refresh_overview !== "string" || value.refresh_overview.length > 500)) {
+    errors.push("refresh_overview: null или строка до 500 символов.");
+  }
+  if (!Array.isArray(value.findings)) return { answer: null, errors: [...errors, "findings: ожидался массив."] };
+
+  const candidates: Candidate[] = [];
+  for (const [index, item] of value.findings.entries()) {
+    if (errors.length >= 20) break;
+    const path = `findings[${index}]`;
+    if (!obj(item)) { errors.push(`${path}: ожидался объект.`); continue; }
+    const before = errors.length;
+    if (item.prior_id !== null) errors.push(`${path}.prior_id: ожидалось null.`);
+    choice(`${path}.status`, item.status, ["open"]);
+    choice(`${path}.area`, item.area, FINDING_AREAS);
+    choice(`${path}.severity`, item.severity, SEVERITIES);
+    for (const key of ["title", "description", "evidence", "impact", "recommendation", "verify", "root_cause"]) {
+      text(`${path}.${key}`, item[key], 4000);
     }
-    return { summary: value.summary, changes: value.changes, unresolved: value.unresolved as string[], refreshOverview: value.refresh_overview as string | null, candidates };
-  } catch { return null; }
+    if (!Array.isArray(item.source_ids) || !item.source_ids.length) errors.push(`${path}.source_ids: ожидался непустой массив идентификаторов.`);
+    else for (const [sourceIndex, id] of item.source_ids.entries()) {
+      if (errors.length >= 20) break;
+      if (typeof id !== "string" || !allowed.has(id)) errors.push(`${path}.source_ids[${sourceIndex}]: укажи source_id из списка допустимых.`);
+    }
+    if (!Array.isArray(item.locations) || !item.locations.length) errors.push(`${path}.locations: ожидался непустой массив.`);
+    else for (const [locationIndex, location] of item.locations.entries()) {
+      if (errors.length >= 20) break;
+      const locationPath = `${path}.locations[${locationIndex}]`;
+      if (!obj(location)) { errors.push(`${locationPath}: ожидался объект.`); continue; }
+      choice(`${locationPath}.kind`, location.kind, LOCATION_KINDS);
+      text(`${locationPath}.target`, location.target, Infinity);
+      if (location.detail !== null && typeof location.detail !== "string") errors.push(`${locationPath}.detail: ожидалась строка или null.`);
+    }
+    if (errors.length !== before) continue;
+    candidates.push({ sourceIds: item.source_ids as string[], rootCause: item.root_cause as string,
+      finding: { priorId: null, status: "open", title: item.title as string, area: item.area as FindingArea, severity: item.severity as Severity,
+        description: item.description as string, evidence: item.evidence as string, impact: item.impact as string,
+        recommendation: item.recommendation as string, verify: item.verify as string, locations: item.locations as FindingLocation[] } });
+  }
+  if (errors.length) return { answer: null, errors: errors.slice(0, 20) };
+  return { errors, answer: { summary: value.summary as string, changes: value.changes as string, unresolved: value.unresolved as string[],
+    refreshOverview: value.refresh_overview as string | null, candidates } };
+}
+export function decodePrPart(raw: string, allowed: Set<string>, bounds = DEFAULT_BOUNDS): PartAnswer | null {
+  return parsePrPart(raw, allowed, bounds).answer;
 }
 function description(node: Node, revision: string): ContextSource {
   const allPaths = [...new Set(node.units.map(u => u.source.path))];
@@ -273,7 +320,8 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
         const allowed = new Set(part.units.map(u => u.source.id));
         const repaired = await repairSchema({ content: run.text, provider: options.primary.provider, model: options.primary.model.id, usage: { input: 0, output: 0 } },
           raw => decodePrPart(raw, allowed, bounds), { id: "pr-node:" + key, hash: part.requestHash, schema: boundedPrompt(merging) + "\nДопустимые source_ids: " + JSON.stringify([...allowed]),
-            limits: selectedLimits, budget, reserve: futureReserve, store, ask, fallbackContextTokens: options.fallback?.contextTokens });
+            limits: selectedLimits, budget, reserve: futureReserve, store, ask, fallbackContextTokens: options.fallback?.contextTokens,
+            validationError: raw => parsePrPart(raw, allowed, bounds).errors.join("\n") });
         // A final node's change description is not passed to another merge request.
         // Keep the schema strict for findings and bound the stored description.
         const finalNode = parts.length === 1;

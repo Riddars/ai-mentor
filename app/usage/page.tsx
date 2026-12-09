@@ -51,13 +51,14 @@ export default async function UsagePage({
   const period = PERIODS.find((p) => String(p) === first(params.period)) ?? 30;
 
   const settings = dailyTokenLimits();
-  const { now, resetActive } = tokenBudgetWindow();
+  const { now, start, resetActive } = tokenBudgetWindow();
+  const resetAt = resetActive ? start : undefined;
   const budgetPeriod = resetActive ? "после сброса бюджета" : "за последние 24 ч";
-  const projects = usageByProject(period, scopeId);
+  const projects = usageByProject(period, scopeId, resetAt);
   // Only a project in the viewer's scope can be picked.
   const project = projects.find((p) => String(p.id) === first(params.project));
-  const days = usageByDay(period, scopeId, project?.id);
-  const kinds = usageByKind(period, scopeId, project?.id);
+  const days = usageByDay(period, scopeId, project?.id, resetAt);
+  const kinds = usageByKind(period, scopeId, project?.id, resetAt);
   const tokens = kinds.reduce((sum, k) => sum + k.tokens, 0);
   const runs = kinds.reduce((sum, k) => sum + k.runs, 0);
   const failures = kinds.reduce((sum, k) => sum + k.failures, 0);

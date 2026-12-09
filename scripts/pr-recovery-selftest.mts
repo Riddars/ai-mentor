@@ -73,6 +73,40 @@ assert.equal(boundaryReview.quality, "complete");
 assert.ok(toolFinalisations > 0);
 assert.ok(!events.includes("context_limit"), "tight batches need no context-limit repack after a tool call");
 
+const candidate = {
+  prior_id: null, status: "open", area: "code", severity: "important", title: "fixture finding",
+  description: "incorrect value", evidence: "added value", impact: "bad output", recommendation: "correct the value",
+  verify: "check output", locations: [{ kind: "file", target: changes[0].newPath, detail: "1" }], source_ids: [sources[0].id],
+};
+const wrongArea = { ...candidate, area: "documentation" };
+const withFindings = (findings: object[]) => JSON.stringify({ ...JSON.parse(answer), findings });
+faux.setResponses([() => fauxAssistantMessage(fauxText(withFindings([candidate, wrongArea])))]);
+let specificRepairs = 0;
+const formatted = await runPrPipeline({ ...isolatedReview(wide), repository: { ...repository, changes: [changes[0]], sources: [sources[0]] },
+  ask: async (messages, options) => {
+    let content: string;
+    if (options?.phase === "json_repair") {
+      assert.match(messages[0].content, /findings\[1\]\.area: получено «documentation»\. Допустимые значения: .*methodology/);
+      assert.equal(messages.some(message => message.content.includes("diff --git")), false);
+      if (++specificRepairs === 1) {
+        assert.match(messages[0].content, /findings\[0\]\.root_cause: обязательная непустая строка/);
+        content = withFindings([{ ...candidate, root_cause: "first cause" }, { ...wrongArea, root_cause: "second cause" }]);
+      } else {
+        assert.doesNotMatch(messages[0].content, /findings\[0\]\.root_cause: /);
+        content = withFindings([{ ...candidate, root_cause: "first cause" }, { ...wrongArea, area: "reproducibility", root_cause: "second cause" }]);
+      }
+    } else {
+      assert.equal(options?.phase, "verify");
+      const { candidates } = JSON.parse(messages[1].content.split("\nИсходные материалы:\n")[0]) as { candidates: Array<{ id: string }> };
+      content = JSON.stringify({ verdicts: candidates.map(({ id }) => ({ id, status: "confirmed", reason: "fixture verification" })) });
+    }
+    return { content, provider: "fixture", model: "fixture", usage: { input: 0, output: 0 } };
+  },
+});
+assert.equal(specificRepairs, 2);
+assert.equal(formatted.quality, "complete");
+assert.deepEqual(formatted.result.findings.map(f => f.area), ["code", "reproducibility"]);
+
 let repairs = 0;
 const schemaStore = memoryPipelineStore();
 const invalid = { content: "invalid", provider: "fixture", model: "fixture", usage: { input: 0, output: 0 } };
