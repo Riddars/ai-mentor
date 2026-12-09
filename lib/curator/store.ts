@@ -1,4 +1,5 @@
 import { getDb } from "@/lib/db";
+import { tokenBudgetWindow } from "./token-limits";
 import type { Role } from "@/lib/auth";
 import type { FindingArea, FindingLocation, Severity } from "@/lib/curator/finding";
 import { presentProjectAudit } from "./project-audit-report";
@@ -954,18 +955,17 @@ export function recordAnalysis(params: {
 }
 
 /**
- * Tokens spent in the last 24 hours, by one project or by all (null). Every outcome
- * counts: the money is spent anyway.
+ * Settled tokens in the current budget window, by one project or by all (null).
  */
 export function recentTokens(projectId: number | null, now = Math.floor(Date.now() / 1000)): number {
   const row = getDb()
     .prepare(
       `SELECT COALESCE(SUM(COALESCE(a.tokens_in, 0) + COALESCE(a.tokens_out, 0)), 0) AS tokens
        FROM analyses a JOIN pull_requests pr ON pr.id = a.pull_request_id
-       WHERE a.created_at > datetime(@now - 86400, 'unixepoch')
+       WHERE a.created_at > datetime(@since, 'unixepoch')
          AND (@projectId IS NULL OR pr.project_id = @projectId)`,
     )
-    .get({ projectId, now }) as { tokens: number };
+    .get({ projectId, since: tokenBudgetWindow(now).start }) as { tokens: number };
   return row.tokens;
 }
 

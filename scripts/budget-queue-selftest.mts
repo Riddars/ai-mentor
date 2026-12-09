@@ -13,7 +13,7 @@ const { getDb } = await import("@/lib/db");
 const store = await import("@/lib/curator/store");
 const { runJob } = await import("@/lib/curator/worker");
 const { runContextReview } = await import("@/lib/curator/context-review");
-const { PipelineWaitError, durablePipelineBudget, loadPipelineJob, parkPipelineBudget, pipelineBudgetWake, wakeAffordablePipelineBudgetJobs } = await import("@/lib/curator/pipeline-job");
+const { PipelineWaitError, admitPipelineDailyCall, durablePipelineBudget, loadPipelineJob, parkPipelineBudget, pipelineBudgetWake, wakeAffordablePipelineBudgetJobs } = await import("@/lib/curator/pipeline-job");
 const faux = fauxProvider(), models = createModels();
 models.setProvider(faux.provider);
 const targets = { primary: { provider: "fixture", model: faux.getModel(), stream: models.streamSimple.bind(models), contextTokens: 128000 },
@@ -95,6 +95,18 @@ try {
   process.env.TOKENS_PER_PROJECT_DAY = "200";
   assert.equal(pipelineBudgetWake(timing, 50, false, now), now + 400);
   assert.equal(pipelineBudgetWake(timing, 150, false, now), now + 1400);
+  const reset = now - 30;
+  process.env.TOKENS_BUDGET_RESET_AT = String(reset);
+  const reserved = createJob(timing, 2);
+  assert.ok(store.markJobRunning(reserved.jobId));
+  durablePipelineBudget(reserved.jobId, 100000, 60000).budget.recordCall({ ...call("cross-reset", 80), startedAt: (reset - 1) * 1000 });
+  store.recordAnalysis({ prId: timingPr, headSha: sha, trigger: "commit", outcome: "ok", tokensIn: 40 });
+  assert.equal(store.recentTokens(timing, now), 40, "the quota excludes the settled pre-reset spend");
+  assert.equal(store.usageByKind(7, undefined, timing).find(x => x.kind === "commit")?.tokens, 240, "historical spend is preserved");
+  assert.doesNotThrow(() => admitPipelineDailyCall(reserved.jobId, 80));
+  assert.throws(() => admitPipelineDailyCall(reserved.jobId, 81), /daily_tokens/, "a pre-reset active reservation still counts");
+  assert.equal(store.recentTokens(timing, now + 86401), 0, "the reset ages out naturally");
+  delete process.env.TOKENS_BUDGET_RESET_AT;
   delete process.env.TOKENS_PER_PROJECT_DAY;
 
   const technical = createJob(project, 3);

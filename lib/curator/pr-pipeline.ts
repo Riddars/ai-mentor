@@ -4,7 +4,7 @@ import { chat, LlmRequestError, type ChatMessage, type ChatOptions, type ChatRes
 import { ContextWindowError, ExecutionBudget, ExecutionBudgetError } from "@/lib/llm/execution";
 import { FINDING_AREAS, LOCATION_KINDS, SEVERITIES, type FindingArea, type FindingLocation, type Severity } from "./finding";
 import { hashText, packContext, rebuildPartRequest, sourceUnit, unitText, type ContextSource, type SourceUnit } from "./context-parts";
-import { measureContext, type ContextLimits } from "./context-size";
+import { measureContext, prAgentHeadroom, type ContextLimits } from "./context-size";
 import { diffRangeMetadata, splitDiffUnit, type ReviewRepository } from "./pr-full-diff";
 import { memoryPipelineStore, type PipelineStore } from "./pipeline-store";
 import { prContextPrompt, prContextVerifyPrompt } from "./prompts";
@@ -106,7 +106,8 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
     "unresolved — не более 20 пунктов. Формулируй вопросы кратко и конкретно.";
   const text = async (units: SourceUnit[]) => (await Promise.all(units.map(async unit => "=== MATERIAL " + JSON.stringify({ sourceId: unit.source.id,
     metadata: unit.source.kind === "diff" ? diffRangeMetadata(unit) : { path: unit.source.path } }) + " ===\n" + await unitText(unit) + "\n=== END MATERIAL ==="))).join("\n");
-  const template = (merging: boolean, selectedLimits = limits) => ({ version: options.useModelOutputLimit ? "pr-context-v3.5" : "pr-context-v3.4", limits: selectedLimits,
+  const template = (merging: boolean, selectedLimits = limits) => ({ version: "pr-context-v3.6",
+    limits: { ...selectedLimits, headroomTokens: prAgentHeadroom(selectedLimits.contextTokens) },
     split: merging ? async () => { throw new Error("context_limit: one PR description cannot fit"); } : splitDiffUnit,
     template: async (units: SourceUnit[]): Promise<ChatMessage[]> => [{ role: "system", content: boundedPrompt(merging) },
       { role: "user", content: options.context + "\nВерсии base/merge-base/head: " + revision + "\nНазначенные материалы:\n" + await text(units) }] });
@@ -116,8 +117,9 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
   // A currently single request may become multipart after a smaller fallback/API window.
   while (repository.sources.length > 0) {
     const probe = ["a", "b"].map(id => description({ id: id.repeat(64), answer: worstAnswer(), units: worstPaths, files: [], denied: [] }, revision));
-    if (measureContext(await template(true).template(probe.map(s => sourceUnit(s))), { ...limits,
-      contextTokens: Math.min(limits.contextTokens, options.fallback?.contextTokens ?? limits.contextTokens) }).fits) break;
+    const probeLimits = { ...limits, contextTokens: Math.min(limits.contextTokens, options.fallback?.contextTokens ?? limits.contextTokens) };
+    const probeTemplate = template(true, probeLimits);
+    if (measureContext(await probeTemplate.template(probe.map(s => sourceUnit(s))), probeTemplate.limits).fits) break;
     if (bounds.summary <= 64 && bounds.changes <= 128) throw new Error("context_limit: context cannot merge bounded PR descriptions");
     bounds = { summary: Math.max(64, Math.floor(bounds.summary * 0.75)), changes: Math.max(128, Math.floor(bounds.changes * 0.75)) };
   }

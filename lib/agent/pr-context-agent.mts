@@ -4,7 +4,7 @@ import { Type, createAssistantMessageEventStream, type AssistantMessage, type Mo
 import { withoutReasoning } from "./pi-model.mts";
 import { createWholeFileReader, type ReadWholeFileResult } from "./whole-file-reader";
 import type { ReviewRepository } from "@/lib/curator/pr-full-diff";
-import { measureContext, type ContextLimits } from "@/lib/curator/context-size";
+import { measureContext, prAgentHeadroom, type ContextLimits } from "@/lib/curator/context-size";
 import { ContextWindowError, ExecutionBudget, ExecutionBudgetError, type CompletionReason, type LlmCallRecord } from "@/lib/llm/execution";
 
 export interface PrAgentTarget {
@@ -69,7 +69,8 @@ export async function runPrContextAgent(options: PrContextAgentOptions): Promise
       if (value.status === "ok" && typeof value.text === "string") available.set(JSON.stringify([value.path, value.revision]), value);
     } catch { throw new Error("Invalid full-file checkpoint"); }
   }
-  const reader = createWholeFileReader({ repository: options.repository, budget: options.budget, limits, available,
+  const reader = createWholeFileReader({ repository: options.repository, budget: options.budget,
+    limits: { ...limits, headroomTokens: prAgentHeadroom(limits.contextTokens) }, available,
     withResult: result => {
       const context = currentContext as { messages?: AgentMessage[]; tools?: unknown };
       const present = new Set((context.messages ?? []).filter(m => m.role === "toolResult").map(m => m.role === "toolResult" ? m.toolCallId : ""));

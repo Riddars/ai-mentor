@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { createModels, fauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
+import { createModels, fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { diffSources, type DiffChange, type ReviewRepository } from "@/lib/curator/pr-full-diff";
 import { runPrPipeline } from "@/lib/curator/pr-pipeline";
 import { memoryPipelineStore } from "@/lib/curator/pipeline-store";
 import { ExecutionBudget } from "@/lib/llm/execution";
 import { repairSchema } from "@/lib/curator/schema-repair";
+import { measureContext } from "@/lib/curator/context-size";
 
 const changes: DiffChange[] = Array.from({ length: 4 }, (_, i) => ({ oldMode: "100644", newMode: "100644", oldBlob: "c".repeat(40), newBlob: "d".repeat(40), oldPath: `${i}.ts`, newPath: `${i}.ts`, status: "M" }));
 const sources = diffSources(Buffer.from(changes.map(c => `diff --git a/${c.newPath} b/${c.newPath}\n--- a/${c.newPath}\n+++ b/${c.newPath}\n@@ -0,0 +1 @@\n+${"x".repeat(8000)}\n`).join("")), changes, "recovery");
@@ -40,6 +41,37 @@ assert.equal(seen.filter(s => s === first).length, 1, "completed replacement chi
 const completed = seen.length;
 await runPrPipeline({ ...options, budget: new ExecutionBudget({ maxTokens: 100, deadlineAt: Date.now() + 60000 }) });
 assert.equal(seen.length, completed);
+
+const boundarySources = diffSources(Buffer.from(changes.map(c => `diff --git a/${c.newPath} b/${c.newPath}\n--- a/${c.newPath}\n+++ b/${c.newPath}\n@@ -0,0 +1 @@\n+${"x".repeat(30000)}\n`).join("")), changes, "agent-headroom");
+const wide = 160000, events: string[] = [];
+let boundary = 0;
+faux.setResponses([context => {
+  boundary = measureContext(context, { contextTokens: wide, outputTokens: 1000 }).required + 64;
+  return fauxAssistantMessage(fauxText(answer));
+}]);
+const boundaryOptions = { ...options, repository: { ...repository, sources: boundarySources }, context: "fixture",
+  primary: { ...primary, contextTokens: wide }, fallback: undefined };
+const isolatedReview = (contextTokens: number) => ({ ...boundaryOptions,
+  primary: { ...primary, contextTokens }, store: memoryPipelineStore(),
+  budget: new ExecutionBudget({ maxTokens: 950000, deadlineAt: Date.now() + 60000 }) });
+assert.equal((await runPrPipeline(isolatedReview(wide))).quality, "complete");
+assert.ok(boundary > 60000 && boundary < wide);
+let toolFinalisations = 0;
+faux.setResponses(Array.from({ length: 60 }, () => context => {
+  if (getCurrentSystemPrompt(context.messages).includes("Сопоставь ВСЕ описания")) return fauxAssistantMessage(fauxText(answer));
+  if (context.messages.some(message => message.role === "toolResult")) {
+    toolFinalisations++;
+    return fauxAssistantMessage(fauxText(answer));
+  }
+  assert.ok(measureContext(context, { contextTokens: boundary, outputTokens: 1000, headroomTokens: 400 }).fits,
+    "a packed boundary request leaves space for the actual Pi envelope and a tool turn");
+  return fauxAssistantMessage(fauxToolCall("read_file", { path: "missing.ts" }), { stopReason: "toolUse" });
+}));
+const boundaryReview = await runPrPipeline({ ...isolatedReview(boundary),
+  onEvent: event => { if (typeof event.reason === "string") events.push(event.reason); } });
+assert.equal(boundaryReview.quality, "complete");
+assert.ok(toolFinalisations > 0);
+assert.ok(!events.includes("context_limit"), "tight batches need no context-limit repack after a tool call");
 
 let repairs = 0;
 const schemaStore = memoryPipelineStore();

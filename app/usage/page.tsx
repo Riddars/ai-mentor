@@ -10,7 +10,7 @@ import {
   type KindUsage,
   type ProjectUsage,
 } from "@/lib/curator/store";
-import { dailyTokenLimits } from "@/lib/curator/token-limits";
+import { dailyTokenLimits, tokenBudgetWindow } from "@/lib/curator/token-limits";
 import { formatTokens, workKindLabel } from "@/lib/format";
 import { AppHeader, PageShell } from "@/components/AppHeader";
 import { Card, CardBody, CardHeader, CardTitle } from "@/components/ui/Card";
@@ -51,6 +51,8 @@ export default async function UsagePage({
   const period = PERIODS.find((p) => String(p) === first(params.period)) ?? 30;
 
   const settings = dailyTokenLimits();
+  const { now, resetActive } = tokenBudgetWindow();
+  const budgetPeriod = resetActive ? "после сброса бюджета" : "за последние 24 ч";
   const projects = usageByProject(period, scopeId);
   // Only a project in the viewer's scope can be picked.
   const project = projects.find((p) => String(p.id) === first(params.project));
@@ -60,9 +62,9 @@ export default async function UsagePage({
   const runs = kinds.reduce((sum, k) => sum + k.runs, 0);
   const failures = kinds.reduce((sum, k) => sum + k.failures, 0);
   const day = project
-    ? { tokens: recentTokens(project.id), budget: settings.projectDailyTokens }
+    ? { tokens: recentTokens(project.id, now), budget: settings.projectDailyTokens }
     : isHead
-      ? { tokens: recentTokens(null), budget: settings.dailyTokens }
+      ? { tokens: recentTokens(null, now), budget: settings.dailyTokens }
       : null;
 
   return (
@@ -108,9 +110,7 @@ export default async function UsagePage({
             <Tile label="Сбои" value={String(failures)} warn={failures > 0} />
             {day && (
               <Tile
-                label={
-                  project ? "Токены проекта за последние 24 ч" : "Токены сервиса за последние 24 ч"
-                }
+                label={`Токены ${project ? "проекта" : "сервиса"} ${budgetPeriod}`}
                 value={formatTokens(day.tokens)}
                 note={day.budget > 0 ? `Лимит: ${formatLimit(day.budget)} токенов` : "Без лимита"}
                 warn={day.budget > 0 && day.tokens >= day.budget}

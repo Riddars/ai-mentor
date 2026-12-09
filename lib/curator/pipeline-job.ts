@@ -10,7 +10,7 @@ import { startRequestedModel } from "./requested-review";
 import { enqueueRequestedReviewStatus } from "./requested-review-status";
 import type { ReviewParams } from "./review";
 
-export const CONTEXT_PIPELINE_VERSION = "context-v3.9";
+export const CONTEXT_PIPELINE_VERSION = "context-v3.10";
 // Earlier PR checkpoints can contain discussion text in the input or derived results.
 export const PR_CONTEXT_INPUT_VERSION = 2;
 export function pipelineConfigurationFingerprint(): string {
