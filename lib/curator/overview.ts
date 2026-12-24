@@ -261,7 +261,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
           throw new Error(`[agent] сбой: ${reply.error}; ${usage}`);
         }
         const onEvent = (event: Record<string, unknown>) => { recordJobEvent(job.id, event); persistCheckpoint(); };
-        const { parsed } = await parseOverviewDraft(reply.text, budget, undefined, { onEvent });
+        const { parsed } = await parseOverviewDraft(reply.text, budget, undefined, { onEvent, snapshot: snapshotMode });
         persistCheckpoint();
         const materials = {
           files: [],

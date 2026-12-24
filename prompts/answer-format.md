@@ -16,7 +16,7 @@
   "findings": [
     {
       "prior_id": <id прошлой находки или null для новой>,
-      "status": "open" | "closed" | "dismissed" | "reopened",
+      "status": {{statuses}},
       "area": "code" | "data" | "methodology" | "reproducibility" | "problem" | "reasoning" | "novelty" | "plan",
       "severity": "critical" | "important" | "info",
       "title": "суть проблемы одной фразой техническим языком, без кода (до 90 знаков)",

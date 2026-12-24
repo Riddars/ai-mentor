@@ -247,6 +247,14 @@ try {
   assert.equal((await parseOverviewDraft(draft([finding]), 0)).parsed?.findings.length, 1);
   let repairCalls = 0;
   const forbiddenRepair = async () => { repairCalls++; throw new Error("Semantic errors must not trigger model repair"); };
+  const ignored: unknown[] = [];
+  const dismissal = { ...finding, prior_id: 22, status: "dismissed", evidence: "", locations: [] };
+  const mixed = draft([{ ...finding, prior_id: 23 }, dismissal]);
+  const result = await parseOverviewDraft(mixed, 100000, forbiddenRepair, { onEvent: e => ignored.push(e) });
+  assert.deepEqual(result.parsed?.findings.map(f => f.priorId), [23]);
+  assert.deepEqual(ignored, [{ type: "overview_finding_ignored", reason: "dismissed", index: 1, priorId: 22 }]);
+  assert.equal((await parseOverviewDraft(draft([dismissal]), 0, forbiddenRepair, { snapshot: true })).parsed, null);
+  assert.equal((await parseOverviewDraft(draft([dismissal, { ...finding, evidence: "" }]), 0)).parsed, null);
   for (const broken of [null, {}, { ...finding, title: "" }, { ...finding, severity: "high" }, { ...finding, status: ["open"] },
     { ...finding, evidence: null }, { ...finding, locations: [{ kind: "unknown", target: "fixture.py", detail: "1" }] },
     { ...finding, locations: [{ kind: "file", target: "", detail: "1" }] },

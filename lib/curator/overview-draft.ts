@@ -38,19 +38,30 @@ function decodeDraft(raw: string): { body: string; data?: unknown; syntaxValid: 
   } catch { return { body, syntaxValid: false }; }
 }
 
-export function parseOverviewModelJson(raw: string) {
+type DraftOptions = ChatOptions & { snapshot?: boolean };
+
+export function parseOverviewModelJson(raw: string, options: DraftOptions = {}) {
   const decoded = decodeDraft(raw);
+  // Whole-repository reconciliation ignores dismissals. Maps must still reject any finding.
+  if (!options.snapshot && object(decoded.data) && Array.isArray(decoded.data.findings)) {
+    decoded.data.findings = decoded.data.findings.filter((finding, index) => {
+      if (!object(finding) || finding.status !== "dismissed") return true;
+      options.onEvent?.({ type: "overview_finding_ignored", reason: "dismissed", index,
+        priorId: Number.isSafeInteger(finding.prior_id) ? finding.prior_id : null });
+      return false;
+    });
+  }
   return decoded.syntaxValid && validOverview(decoded.data) ? parseModelJson(JSON.stringify(decoded.data)) : null;
 }
 
 /** Keep strings, values, field order and nesting. Only separators outside strings can change. */
 export async function parseOverviewDraft(raw: string, budget: number | ExecutionBudget,
   ask: (messages: ChatMessage[], options?: ChatOptions) => Promise<ChatResult> = chat,
-  options: ChatOptions = {}) {
+  options: DraftOptions = {}) {
   const runtime = budget instanceof ExecutionBudget ? budget : options.budget;
   const allowance = typeof budget === "number" ? budget : budget.remainingTokens;
   const spend = emptySpend();
-  const original = parseOverviewModelJson(raw);
+  const original = parseOverviewModelJson(raw, options);
   if (original) return { parsed: original, spend };
   const { body, syntaxValid } = decodeDraft(raw);
   // Missing semantic fields are not separators: a model must not invent them during repair.
@@ -78,7 +89,7 @@ export async function parseOverviewDraft(raw: string, budget: number | Execution
       reason = "В прошлом варианте осталась синтаксическая ошибка JSON.";
       continue;
     }
-    const parsed = parseOverviewModelJson(fixed);
+    const parsed = parseOverviewModelJson(fixed, options);
     if (parsed) return { parsed, spend };
     break;
   }

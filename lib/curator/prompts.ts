@@ -17,13 +17,17 @@ function render(name: string, values: Record<string, string> = {}): string {
 /** System prompt of a PR review. */
 export function reviewPrompt(): string {
   return render("review", {
+    statuses: '"open" | "closed" | "dismissed" | "reopened"',
     tail: '"refresh_overview": "одна фраза: почему после слияния этого PR заметки о проекте станут неверными, или null"',
   });
 }
 
 /** System prompt of a full project overview. */
 export function overviewPrompt(): string {
-  return render("overview", { tail: '"notes": "полный текст заметок о проекте"' });
+  return render("overview", {
+    statuses: '"open" | "closed" | "reopened"',
+    tail: '"notes": "полный текст заметок о проекте"',
+  });
 }
 
 /** Rules appended to the review prompt when the model works over a repository copy. */
