@@ -294,7 +294,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
           return;
         }
         if (reply.partialReview || reply.partialCopy) {
-          result = { quality: "partial", reason: reply.partialCopy ? "incomplete_snapshot" : diagnostics?.reason ?? "incomplete_snapshot" };
+          result = { quality: "partial", reason: reply.partialCopy ? "incomplete_snapshot" : diagnostics?.reason ?? "research_incomplete" };
           const id = record("partial", { ...base, summary: parsed.summary, rawResponse: reply.text });
           result.analysisId = id;
           if (parsed.notes) setAnalysisComment(id, parsed.notes);

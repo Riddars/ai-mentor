@@ -61,14 +61,6 @@ export async function runPrContextAgent(options: PrContextAgentOptions): Promise
   const pendingToolResults: AgentMessage[] = [];
   let activeToolId = "";
   const available = new Map<string, ReadWholeFileResult>();
-  // Only full results actually present in the restored transcript count as already available.
-  for (const message of options.checkpoint?.messages ?? []) {
-    if (message.role !== "toolResult" || message.toolName !== "read_file") continue;
-    try {
-      const value = JSON.parse(message.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("")) as ReadWholeFileResult;
-      if (value.status === "ok" && typeof value.text === "string") available.set(JSON.stringify([value.path, value.revision]), value);
-    } catch { throw new Error("Invalid full-file checkpoint"); }
-  }
   const reader = createWholeFileReader({ repository: options.repository, budget: options.budget,
     limits: { ...limits, headroomTokens: prAgentHeadroom(limits.contextTokens) }, available,
     withResult: result => {
@@ -78,15 +70,26 @@ export async function runPrContextAgent(options: PrContextAgentOptions): Promise
         { role: "toolResult", toolCallId: activeToolId, toolName: "read_file", content: [{ type: "text", text: JSON.stringify(result) }],
           isError: result.status === "denied", timestamp: Date.now() }] };
     }, futureReserve: () => options.futureReserve });
-  const parameters = Type.Object({ path: Type.String(), revision: Type.Optional(Type.Union([Type.Literal("head"), Type.Literal("base")])) }, { additionalProperties: false });
-  const tool: AgentTool<typeof parameters> = { name: "read_file", label: "Прочитать файл целиком",
-    description: "Read an entire tracked text file. revision=head (default) or base (merge-base). No line ranges. If refused, finish with explicit uncertainty.", parameters,
+  // Replay results without billing or counting calls twice.
+  for (const message of options.checkpoint?.messages ?? []) {
+    if (message.role !== "toolResult" || message.toolName !== "read_file") continue;
+    try {
+      const value = JSON.parse(message.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("")) as ReadWholeFileResult;
+      if (value.status === "ok" && typeof value.text !== "string") throw new Error();
+      reader.remember(value);
+    } catch { throw new Error("Invalid full-file checkpoint"); }
+  }
+  const parameters = Type.Object({ from: Type.Optional(Type.Integer({ minimum: 1 })), to: Type.Optional(Type.Integer({ minimum: 1 })), path: Type.String(), revision: Type.Optional(Type.Union([Type.Literal("head"), Type.Literal("base")])) }, { additionalProperties: false });
+  const tool: AgentTool<typeof parameters> = { name: "read_file", label: "Прочитать файл или строки",
+    description: "Read tracked text at head (default) or base. Optional from and to: inclusive 1-based lines, maximum 500. For context overflow retry with a specific range.", parameters,
     async execute(id, args) {
       activeToolId = id;
-      const result = await reader.read(args.path, args.revision);
+      const refused = options.budget.consumeTools();
+      if (refused) throw new ExecutionBudgetError(refused);
+      const result = await reader.read(args.path, args.revision, args.from, args.to);
       pendingToolResults.push({ role: "toolResult", toolCallId: id, toolName: "read_file", content: [{ type: "text", text: JSON.stringify(result) }],
         isError: result.status === "denied", timestamp: Date.now() });
-      if (result.status === "denied" || reader.stalled) finalising = true;
+      if (reader.stalled || (result.status === "denied" && !result.reason?.includes("exceeds_remaining_context"))) finalising = true;
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: undefined, isError: result.status === "denied" };
     } };
   const emit = (event: Record<string, unknown>) => { try { options.onEvent?.(event); } catch { throw new ExecutionBudgetError("process_failure"); } };

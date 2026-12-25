@@ -68,6 +68,7 @@ const DIAGNOSTIC_REASON_LABEL: Record<string, string> = {
   provider_timeout: "Провайдер не ответил вовремя", provider_network: "Ошибка соединения с провайдером",
   provider_http: "Провайдер вернул ошибку", provider_error: "Ошибка провайдера",
   invalid_format: "Ответ не соответствует формату", parse_error: "Ответ не удалось разобрать",
+  research_incomplete: "Остались непроверенные вопросы обзора",
   no_progress: "Повторные действия не продвинули проверку", incomplete_snapshot: "Копия репозитория неполная",
   incomplete_research: "Остались существенные вопросы", incomplete: "Проверка не завершена",
   cancelled: "Проверка отменена", superseded: "Проверка заменена новой",

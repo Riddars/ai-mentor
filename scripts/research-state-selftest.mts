@@ -286,6 +286,11 @@ try {
       assert.equal(finalInstructionsValid, true);
       assert.equal(finalUserOccurrences, 1);
     });
+    faux.setResponses([fauxAssistantMessage(fauxText(answer)), fauxAssistantMessage(fauxText(answer))]);
+    const unfinished = await runAgent({ root: fixtureRoot, overview: true, systemPrompt: core, userPrompt: user,
+      models, model: faux.getModel(), limits: { maxToolCalls: 10, maxTokens: 200_000, timeoutMs: 60_000 } });
+    assert.equal(unfinished.partialReview, true);
+    assert.equal(unfinished.diagnostics?.reason, "research_incomplete");
   }
   const contextRoot = join(root, "context-rebuild");
   await mkdir(contextRoot);

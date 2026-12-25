@@ -2,7 +2,7 @@
 export type CompletionReason =
   | "completed" | "token_limit" | "tool_limit" | "output_limit" | "deadline"
   | "provider_timeout" | "provider_network" | "provider_http" | "invalid_format"
-  | "no_progress" | "incomplete_snapshot" | "cancelled" | "superseded"
+  | "no_progress" | "research_incomplete" | "incomplete_snapshot" | "cancelled" | "superseded"
   | "process_failure" | "interrupted" | "format_error" | "stall" | "context_limit" | "daily_tokens" | "daily_capacity";
 export type LlmPhase = "research" | "compact" | "synthesis" | "json_repair" | "verify";
 export type UsageSource = "reported" | "estimated" | "unknown";

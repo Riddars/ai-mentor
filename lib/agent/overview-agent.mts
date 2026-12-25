@@ -214,7 +214,7 @@ export async function runOverviewAgent(options: RunAgentOptions): Promise<AgentR
   const text = textOf(last);
   const complete = researchComplete(state) && !error && Boolean(text) && reason !== "deadline" && reason !== "cancelled";
   if (complete) reason = "completed";
-  reason ??= error ? failureReason(error) : "incomplete_snapshot";
+  reason ??= error ? failureReason(error) : "research_incomplete";
   if (!text && !error) error = "Агент завершился без итогового ответа";
   emit({ type: "run_finished", reason, complete, budget: budget.snapshot() });
   return { text: error ? "" : text, error, partialReview: !complete, steps: assistants.length,

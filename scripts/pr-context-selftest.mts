@@ -147,6 +147,37 @@ try {
   assert.equal(batched.error, null);
   assert.equal(batched.files.length, 1, "second tool call includes first pending result in admission");
   assert.equal(batched.denied.length, 1);
+  const large = { ...repository, readFile: async (path: string) => ({ path, revision: head, blob: fresh, mode: "100644",
+    bytes: Buffer.from(Array.from({ length: 6000 }, (_, i) => "line " + (i + 1)).join("\n")) }) };
+  const ranged = fauxProvider(), rangeModels = createModels(); rangeModels.setProvider(ranged.provider);
+  const read = (path: string, from?: number, to?: number) => fauxAssistantMessage(
+    fauxToolCall("read_file", from && to ? { path, from, to } : { path }), { stopReason: "toolUse" });
+  const callsBefore = budget.toolCalls;
+  ranged.setResponses([read("a.ts"), read("a.ts", 99, 100), read("b.ts", 1, 2), read("a.ts", 99, 100),
+    read("b.ts", 1, 2), context => {
+      assert.deepEqual(getCurrentTools(context.messages), []);
+      return fauxAssistantMessage(fauxText(final));
+    }]);
+  const rangeOptions = { repository: large, systemPrompt: "review", userPrompt: "FULL_DIFF", budget, futureReserve: 0,
+    primary: { provider: "fixture", model: ranged.getModel(), stream: rangeModels.streamSimple.bind(rangeModels), contextTokens: 16000 } };
+  const ranges = await runPrContextAgent(rangeOptions);
+  assert.equal(ranges.error, null);
+  assert.equal(budget.toolCalls - callsBefore, 5);
+  assert.equal(ranges.denied.length, 0);
+  assert.equal(ranges.files[0].text, "99\tline 99\n100\tline 100");
+  assert.equal(ranges.files.length, 2);
+  const messages = ranges.checkpoint.messages;
+  const lastRead = messages.findLastIndex(m => m.role === "toolResult");
+  ranged.setResponses([read("b.ts", 1, 2), context => {
+    assert.deepEqual(getCurrentTools(context.messages), []);
+    return fauxAssistantMessage(fauxText(final));
+  }]);
+  const restored = await runPrContextAgent({ ...rangeOptions, checkpoint: { messages: messages.slice(0, lastRead - 1), finalising: false } });
+  assert.equal(restored.text, final);
+  assert.equal(restored.modelCalls, 2);
+  assert.equal(budget.toolCalls - callsBefore, 6);
+  assert.equal((await reader.read(".env", "head", 1, 2)).status, "denied");
+  assert.equal((await reader.read("a.ts", "head", 1, 501)).reason, "invalid_range");
   const clipped = fauxProvider(), clippedModels = createModels(); clippedModels.setProvider(clipped.provider);
   clipped.setResponses([fauxAssistantMessage(fauxText(final), { stopReason: "length" })]);
   const truncated = await runPrContextAgent({ repository, systemPrompt: "review", userPrompt: "FULL_DIFF", budget, futureReserve: 0,

@@ -32,6 +32,15 @@ assert.equal(minimal.issues.length, 0);
 assert.equal(minimal.units.length, 1);
 assert.ok(minimal.units[0].to - minimal.units[0].from < sources[0].bytes / 10, "one relevant hunk, not all 50 hunks");
 assert.equal(reads.length, 0, "complete visible citation does not demand an entire giant file");
+const excerpt = { units: [], files: [{ path: "huge.ts", revision: "head" as const, sha: head, status: "ok" as const,
+  from: 98, to: 99, text: "98\tfirst\n99\tlast" }] };
+const checkExcerpt = (lines: string) => collectPrEvidence(excerpt, [location("huge.ts", lines)], [], repository, limits, budget(), 0, template);
+const inside = await checkExcerpt("99");
+assert.equal(inside.issues.length, 0);
+assert.match(inside.messages[1].content, /LINE RANGE/);
+assert.equal(reads.length, 0);
+assert.ok((await checkExcerpt("99-100")).issues.length);
+assert.deepEqual(reads.pop(), ["huge.ts", "head"]);
 const missingRange = await collectPrEvidence(owner, [location("huge.ts", "2-100")], [sources[0].id], repository, limits, budget(), 0, template);
 assert.ok(missingRange.issues.some(i => i.reason === "context_limit"));
 assert.deepEqual(reads.pop(), ["huge.ts", "head"], "one visible line cannot establish a 99-line citation");

@@ -1,5 +1,5 @@
 import type { PrAgentTarget, PrAgentCheckpoint } from "@/lib/agent/pr-context-agent.mjs";
-import { FILE_POLICY_DENIAL, type ReadWholeFileResult } from "@/lib/agent/whole-file-reader";
+import { fileHistory, FILE_POLICY_DENIAL, type ReadWholeFileResult } from "@/lib/agent/whole-file-reader";
 import { chat, LlmRequestError, type ChatMessage, type ChatOptions, type ChatResult } from "@/lib/llm/chat";
 import { ContextWindowError, ExecutionBudget, ExecutionBudgetError } from "@/lib/llm/execution";
 import { FINDING_AREAS, LOCATION_KINDS, SEVERITIES, type FindingArea, type FindingLocation, type Severity } from "./finding";
@@ -224,12 +224,12 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
     if (last?.role !== "assistant" || last.stopReason !== "stop") return null;
     const answer = decodePrPart(last.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("\n"), allowed, bounds);
     if (!answer) return null;
-    const files = new Map<string, ReadWholeFileResult>(), denied: ReadWholeFileResult[] = [];
+    const { available: files, denied, remember } = fileHistory();
     for (const message of checkpoint.messages) {
       if (message.role !== "toolResult" || message.toolName !== "read_file") continue;
       const file = JSON.parse(message.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("")) as ReadWholeFileResult;
-      if (file.status === "ok" && typeof file.text === "string") files.set(JSON.stringify([file.path, file.revision]), file);
-      else if (file.status === "denied") denied.push(file);
+      if (file.status === "ok" && typeof file.text !== "string") throw new Error("Invalid file checkpoint");
+      remember(file);
     }
     const node: Node = { id: key, answer, units, files: [...files.values()], denied, capabilityKey: options.capabilityKey,
       refs: merging ? Object.fromEntries(part.units.map(u => [u.source.id, [...new Set(parents.get(u.source.id)!.units.map(v => v.source.id))]])) : undefined };

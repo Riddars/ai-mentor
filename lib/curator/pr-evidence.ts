@@ -1,6 +1,6 @@
 import type { ChatMessage } from "@/lib/llm/chat";
 import { ExecutionBudget } from "@/lib/llm/execution";
-import { createWholeFileReader, type ReadWholeFileResult } from "@/lib/agent/whole-file-reader";
+import { fileKey, createWholeFileReader, type ReadWholeFileResult } from "@/lib/agent/whole-file-reader";
 import type { FindingLocation } from "./finding";
 import { sourceUnit, unitText, type SourceUnit } from "./context-parts";
 import { measureContext, type ContextLimits } from "./context-size";
@@ -17,7 +17,7 @@ export function renderPrEvidence(proof: EvidenceProof): string {
   return "Версии: " + JSON.stringify(proof.revisions) + "\n" + proof.diff.map(d =>
     "=== DIFF " + JSON.stringify(d.metadata) + " ===\n" + d.text + "\n=== END DIFF ===").join("\n") + "\n" + proof.files.map(file => {
       const { text, ...metadata } = file;
-      return "=== WHOLE FILE " + JSON.stringify(metadata) + " ===\n" + text + "\n=== END FILE ===";
+      return "=== " + (file.from === undefined ? "WHOLE FILE" : "LINE RANGE") + " " + JSON.stringify(metadata) + " ===\n" + text + "\n=== END FILE ===";
     }).join("\n");
 }
 /** Shared by new candidates and former findings; diff selection is not clipped file reading. */
@@ -52,7 +52,7 @@ export async function collectPrEvidence(owner: EvidenceOwner, locations: Finding
   const units = [...new Map(selected.map(u => [u.id, u])).values()];
   const files = new Map(owner.files.filter(f => !reviewFileExclusion(f.path, repository.changes) && f.status === "ok" && typeof f.text === "string" &&
     f.sha === (f.revision === "head" ? repository.head : repository.mergeBase))
-    .map(f => [JSON.stringify([f.path, f.revision]), f]));
+    .map(f => [fileKey(f), f]));
   const diff = await Promise.all(units.map(async u => ({ metadata: diffRangeMetadata(u), text: await unitText(u) })));
   const proof = (): EvidenceProof => ({ revisions: { base: repository.mergeBase, head: repository.head }, diff, files: [...files.values()] });
   const messages = () => template(proof());
@@ -67,6 +67,8 @@ export async function collectPrEvidence(owner: EvidenceOwner, locations: Finding
     for (const location of relevant) {
       const range = citedRange(location);
       if (!range) { need = true; continue; }
+      if ([...files.values()].some(f => f.path === path && f.revision === revision(path) && f.from !== undefined &&
+        f.from <= range.from && f.to! >= range.to)) continue;
       const covered = new Set<number>();
       for (const unit of units) {
         const source = unit.source as DiffSource;
