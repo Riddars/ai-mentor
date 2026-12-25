@@ -4,7 +4,7 @@ import { chat, LlmRequestError, type ChatMessage, type ChatOptions, type ChatRes
 import { ExecutionBudget } from "@/lib/llm/execution";
 import { addSpend, emptySpend, type Spend } from "@/lib/llm/spend";
 import { notebookCells } from "@/lib/curator/notebook";
-import { snapshotExclusion } from "@/lib/curator/snapshot-policy";
+import { projectExclusion, snapshotExclusion } from "@/lib/curator/snapshot-policy";
 import { lineRange } from "@/lib/curator/scope";
 import { verifyPrompt } from "@/lib/curator/prompts";
 import type { ReconcileResult, ReconciledFinding } from "@/lib/curator/store";
@@ -36,13 +36,14 @@ export interface VerifyOutcome {
 }
 
 /** Lines of a repository file as the agent saw them; null if missing or not text. */
-async function fileLines(root: string, target: string): Promise<string[] | null> {
+async function fileLines(root: string, target: string, overview = false): Promise<string[] | null> {
   try {
     const realRoot = await realpath(root);
     const full = await realpath(resolve(realRoot, target.replace(/^\/+/, "")));
     if (!full.startsWith(realRoot + sep)) return null;
-    if (snapshotExclusion(target) || snapshotExclusion(full.slice(realRoot.length + 1).split(sep).join("/"))) return null;
-    if ((await stat(full)).size > MAX_TEXT_BYTES) return null;
+    const size = (await stat(full)).size;
+    const exclude = overview ? (path: string) => projectExclusion(path, size) : snapshotExclusion;
+    if (size > MAX_TEXT_BYTES || exclude(target) || exclude(full.slice(realRoot.length + 1).split(sep).join("/"))) return null;
     const raw = await readFile(full, "utf8");
     if (target.toLowerCase().endsWith(".ipynb")) return notebookCells(raw)?.split("\n") ?? null;
     return raw.includes("\0") ? null : raw.split(/\r?\n/);
@@ -57,13 +58,13 @@ interface Checked {
   fileCitations: number;
 }
 
-async function checkCitations(root: string, finding: ReconciledFinding): Promise<Checked> {
+async function checkCitations(root: string, finding: ReconciledFinding, overview: boolean): Promise<Checked> {
   const out: Checked = { excerpts: [], broken: [], fileCitations: 0 };
   for (const location of finding.locations ?? []) {
     if (location.kind !== "file") continue;
     out.fileCitations += 1;
     const where = `${location.target}${location.detail ? `:${location.detail}` : ""}`;
-    const lines = await fileLines(root, location.target);
+    const lines = await fileLines(root, location.target, overview);
     if (lines === null) {
       out.broken.push(`${where} — файла нет`);
       continue;
@@ -118,6 +119,7 @@ export async function verifyFindings(
   root: string,
   ask: (messages: ChatMessage[], options?: ChatOptions) => Promise<ChatResult> = chat,
   options: ChatOptions | ExecutionBudget = {},
+  overview = false,
 ): Promise<VerifyOutcome> {
   const dropped: DroppedFinding[] = [];
   const drop = new Set<number>();
@@ -125,7 +127,7 @@ export async function verifyFindings(
 
   for (const [index, finding] of result.findings.entries()) {
     if (finding.priorId !== null) continue;
-    const checked = await checkCitations(root, finding);
+    const checked = await checkCitations(root, finding, overview);
     if (checked.fileCitations > 0 && checked.broken.length === checked.fileCitations) {
       drop.add(index);
       dropped.push({ title: finding.title, reason: `указанные места не существуют: ${checked.broken.join("; ")}` });

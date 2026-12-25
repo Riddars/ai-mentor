@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS student_responses (
   UNIQUE (comment_id)
 );
 
+CREATE TABLE IF NOT EXISTS pending_review_commands (
+  comment_id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  pr_number INTEGER NOT NULL,
+  installation_id INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  association TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  retry_at TEXT DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS github_events (
   id          INTEGER PRIMARY KEY,
   delivery_id TEXT NOT NULL,

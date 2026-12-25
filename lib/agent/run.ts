@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { downloadTextSnapshot } from "@/lib/agent/text-snapshot";
 import { fork } from "node:child_process";
 import { createWriteStream } from "node:fs";
@@ -89,14 +90,14 @@ async function downloadTarball(target: AgentTarget, dest: string, timeoutMs = DO
 
 export async function prepareRepositoryArchive(target: AgentTarget, tarPath: string, overview = false, budget?: ExecutionBudget) {
   if (budget && budget.remainingMs <= 0) throw new ExecutionBudgetError("deadline");
-  try {
-    await downloadTarball(target, tarPath, Math.min(DOWNLOAD_TIMEOUT_MS, budget?.remainingMs ?? DOWNLOAD_TIMEOUT_MS));
-  } catch (error) {
-    if (!(error instanceof ArchiveTooLarge) || !overview) throw error;
+  if (overview) {
     const token = await getInstallationToken(target.installationId);
-    if (budget && budget.remainingMs <= 0) throw new ExecutionBudgetError("deadline");
-    return downloadTextSnapshot(`/repos/${target.owner}/${target.repo}`, target.headSha, token, tarPath);
+    const signal = AbortSignal.timeout(Math.max(1, Math.min(DOWNLOAD_TIMEOUT_MS, budget?.remainingMs ?? DOWNLOAD_TIMEOUT_MS)));
+    await downloadTextSnapshot(`/repos/${target.owner}/${target.repo}`, target.headSha, token, tarPath, signal);
+  } else {
+    await downloadTarball(target, tarPath, Math.min(DOWNLOAD_TIMEOUT_MS, budget?.remainingMs ?? DOWNLOAD_TIMEOUT_MS));
   }
+  return undefined;
 }
 
 /** Environment of the agent process: what Node needs to run and reach the network, plus the model key. */
@@ -204,11 +205,11 @@ export interface AgentRun {
 }
 
 /** Obtain an immutable complete copy without starting an agent or exposing model tools. */
-export async function withRepositoryCopy<T>(target: AgentTarget, budget: ExecutionBudget, consume: (root: string) => Promise<T>): Promise<T> {
+export async function withRepositoryCopy<T>(target: AgentTarget, budget: ExecutionBudget, consume: (root: string) => Promise<T>, legacyMap = false): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), TEMP_PREFIX));
   try {
     const tarPath = join(dir, "repo.tar.gz"), root = join(dir, "repo");
-    const partial = await prepareRepositoryArchive(target, tarPath, true, budget);
+    const partial = await prepareRepositoryArchive(target, tarPath, !legacyMap, budget);
     const { mkdir } = await import("node:fs/promises");
     const { extractTarball } = await import("./workspace");
     const { snapshotExclusion } = await import("@/lib/curator/snapshot-policy");
@@ -336,6 +337,7 @@ export async function runAgentWithFallback(
         const call = { ...item, provider };
         attemptCallIds.add(call.id);
         const index = calls.findIndex(existing => existing.id === call.id);
+        if (index >= 0 && isDeepStrictEqual(calls[index], call)) continue;
         if (index >= 0) calls[index] = call; else calls.push(call);
         budget.recordCall(call);
       }

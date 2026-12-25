@@ -4,7 +4,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai";
-import { pathContentExclusion, snapshotExclusion } from "@/lib/curator/snapshot-policy";
+import { pathContentExclusion, projectExclusion, snapshotExclusion } from "@/lib/curator/snapshot-policy";
 import { notebookCells } from "@/lib/curator/notebook";
 import { formatSize } from "@/lib/agent/workspace";
 import { jsonGet, jsonInfo, xmlGet, xmlInfo } from "@/lib/agent/structured.mjs";
@@ -60,9 +60,11 @@ async function resolveInside(root: string, path: string): Promise<{ full: string
   return { full, rel };
 }
 
-async function resolveReviewableFile(root: string, path: string) {
+async function resolveReviewableFile(root: string, path: string, overview: boolean) {
   const resolved = await resolveInside(root, path);
-  const excluded = snapshotExclusion(path) ?? snapshotExclusion(resolved.rel);
+  const size = overview ? (await stat(resolved.full)).size : 0;
+  const exclude = overview ? (p: string) => projectExclusion(p, size) : snapshotExclusion;
+  const excluded = exclude(path) ?? exclude(resolved.rel);
   if (excluded) throw new Error(`File content excluded by policy: ${excluded}`);
   return resolved;
 }
@@ -317,7 +319,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
     execute: (_id, { path, from, to, reason }) =>
       record("read_file", { path, from, to, reason }, async () => {
         if (from !== undefined && to !== undefined && to < from) throw new Error("Last line must not precede the first line.");
-        const { full, rel } = await resolveReviewableFile(root, path);
+        const { full, rel } = await resolveReviewableFile(root, path, overview);
         const size = (await stat(full)).size;
         if (size > MAX_OUTPUT_CHARS && /\.json$/i.test(rel)) return emit(`${rel}\n${await jsonInfo(full)}\nДля точного значения используй json_get.`, false, rel, { path: rel, kind: "json_summary", truncated: true, reason });
         if (size > MAX_OUTPUT_CHARS && /\.xml$/i.test(rel)) return emit(`${rel}\n${await xmlInfo(full)}`, false, rel, { path: rel, kind: "xml_summary", truncated: true, reason });
@@ -356,7 +358,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
     execute: (_id, { text: needle, path, offset, reason }) =>
       record("grep", { text: needle, path, offset, reason }, async () => {
         const { full: base, rel: baseRel } = await resolveInside(root, path ?? "");
-        if ((await stat(base)).isFile()) await resolveReviewableFile(root, path ?? "");
+        if ((await stat(base)).isFile()) await resolveReviewableFile(root, path ?? "", overview);
         const target = needle.toLowerCase();
         const matches: string[] = [];
         let total = 0;
@@ -374,7 +376,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
             return;
           }
           if (!info.isFile()) return;
-          if (snapshotExclusion(rel)) { skipped += 1; return; }
+          if (overview ? projectExclusion(rel, info.size) : snapshotExclusion(rel)) { skipped += 1; return; }
           if (info.size > MAX_OUTPUT_CHARS && /\.(?:json|xml)$/i.test(rel)) { skipped += 1; return; }
           if (info.size > MAX_GREP_FILE_BYTES && !isNotebook(rel)) {
             skipped += 1;
@@ -409,7 +411,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
     description: "Summarize a JSON file without sending all records: array counts and small samples.",
     parameters: tableParams,
     execute: (_id, { path, reason }) => record("json_info", { path, reason }, async () => {
-      const { full, rel } = await resolveReviewableFile(root, path);
+      const { full, rel } = await resolveReviewableFile(root, path, overview);
       if (!/\.json$/i.test(rel)) throw new Error(`Not a reviewable JSON file: ${rel}`);
       return emit(`${rel}\n${await jsonInfo(full)}`, false, rel, { path: rel, kind: "json_summary", truncated: true, reason });
     }),
@@ -419,7 +421,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
     description: "Read one concrete JSON path with a bounded result, e.g. /runs/17/metrics.",
     parameters: jsonGetParams,
     execute: (_id, { path, key, reason }) => record("json_get", { path, key, reason }, async () => {
-      const { full, rel } = await resolveReviewableFile(root, path);
+      const { full, rel } = await resolveReviewableFile(root, path, overview);
       if (!/\.json$/i.test(rel)) throw new Error(`Not a reviewable JSON file: ${rel}`);
       return emit(`${rel}\n${await jsonGet(full, key)}`, true, rel, { path: rel, kind: "json_value", selector: key, reason });
     }),
@@ -429,7 +431,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
     description: "Count XML elements and list their attributes without showing the full file.",
     parameters: tableParams,
     execute: (_id, { path, reason }) => record("xml_info", { path, reason }, async () => {
-      const { full, rel } = await resolveReviewableFile(root, path);
+      const { full, rel } = await resolveReviewableFile(root, path, overview);
       if (!/\.xml$/i.test(rel)) throw new Error(`Not an XML file: ${rel}`);
       return emit(`${rel}\n${await xmlInfo(full)}`, false, rel, { path: rel, kind: "xml_summary", truncated: true, reason });
     }),
@@ -438,7 +440,7 @@ export function createTools(root: string, log: ToolLog, overview = false, output
     name: "xml_get", label: "XML element",
     description: "Read one bounded XML element by path and occurrence index.", parameters: xmlGetParams,
     execute: (_id, { path, element, index, reason }) => record("xml_get", { path, element, index, reason }, async () => {
-      const { full, rel } = await resolveReviewableFile(root, path);
+      const { full, rel } = await resolveReviewableFile(root, path, overview);
       if (!/\.xml$/i.test(rel)) throw new Error(`Not an XML file: ${rel}`);
       return emit(`${rel}\n${await xmlGet(full, element, index)}`, true, rel, { path: rel, kind: "xml_element", selector: `${element}[${index}]`, reason });
     }),

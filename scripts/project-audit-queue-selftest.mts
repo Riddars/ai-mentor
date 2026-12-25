@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { generateKeyPairSync } from "node:crypto";
-import { gzipSync } from "node:zlib";
-import { Header } from "tar";
+import { createHash, generateKeyPairSync } from "node:crypto";
 
 const directory = await mkdtemp(join(tmpdir(), "audit-queue-"));
 Object.assign(process.env, { DATABASE_PATH: join(directory, "test.db"), CURATOR_REVIEWER: "llm", LLM_PROVIDER: "selectel", LLM_MODEL: "fixture",
@@ -18,13 +16,10 @@ const auditStore = await import("@/lib/curator/project-audit-store");
 const { executeProjectAuditJob, startProjectAudit } = await import("@/lib/curator/project-audit");
 const { runJob } = await import("@/lib/curator/worker");
 const { pipelineDailyLiability, wakeChangedPipelineJobs } = await import("@/lib/curator/pipeline-job");
-const blocks: Buffer[] = [];
-for (const [path, content] of [["code.ts", "export const valid = (expiry: number) => expiry < Date.now();\n"], ["data.csv", "CSV_PRIVATE_VALUES"], ["RESEARCH.md", "Expiry must be in the future."]]) {
-  const bytes = Buffer.from(content), header = Buffer.alloc(512);
-  new Header({ path: "repo/" + path, type: "File", size: bytes.length, mode: 0o600 }).encode(header);
-  blocks.push(header, bytes, Buffer.alloc((512 - bytes.length % 512) % 512));
-}
-const archive = gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
+const files = ([["code.ts", "export const valid = (expiry: number) => expiry < Date.now();\n"], ["data.csv", "CSV_PRIVATE_VALUES"], ["RESEARCH.md", "Expiry must be in the future."]]).map(([path, text]) => {
+  const data = Buffer.from(text);
+  return { path, data, sha: createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex") };
+});
 const sha = "a".repeat(40), notes = "### Суть\nTokens\n### Карта репозитория\ncode.ts\n### Путь данных\nнет\n### Сознательные решения\nнет";
 let head = sha, searchCalls = 0, verificationCalls = 0, failVerification = false, githubWrites = 0, auditPhase = false;
 let historyVerdict = "duplicate", sourceId = "", mapCalls = 0;
@@ -36,7 +31,15 @@ globalThis.fetch = async (input, init) => {
   if (path.endsWith("/access_tokens")) return Response.json({ token: "fixture", expires_at: "2099-01-01T00:00:00Z" });
   if (path.endsWith("/repos/sample/project")) return Response.json({ default_branch: "main" });
   if (path.endsWith("/branches/main")) return Response.json({ commit: { sha: head } });
-  if (path.includes("/tarball/")) { assert.ok(path.endsWith(sha)); return new Response(new Uint8Array(archive)); }
+  if (path.includes("/git/trees/")) {
+    assert.ok(path.endsWith(sha));
+    return Response.json({ truncated: false, tree: files.map(({ path, data, sha }) => ({ path, sha, type: "blob", mode: "100644", size: data.length })) });
+  }
+  if (path.includes("/git/blobs/")) {
+    const file = files.find(f => path.endsWith(f.sha))!;
+    assert.ok(!file.path.endsWith(".csv"));
+    return Response.json({ encoding: "base64", content: file.data.toString("base64") });
+  }
   if (path.endsWith("/chat/completions")) {
     const body = JSON.parse(String(init?.body));
     assert.equal(body.tools, undefined);

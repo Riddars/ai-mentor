@@ -14,6 +14,7 @@ Object.assign(process.env, { DATABASE_PATH: join(dir, "db"), CURATOR_REVIEWER: "
 delete process.env.GITHUB_APP_PRIVATE_KEY_PATH;
 delete process.env.PR_REVIEW_TRIGGER;
 
+const { drainReviewCommands } = await import("@/lib/curator/review");
 const { POST } = await import("@/app/api/github/webhook/route");
 const { getDb } = await import("@/lib/db");
 const { runContextReview } = await import("@/lib/curator/context-review");
@@ -31,6 +32,7 @@ const pr = (number: number, head: string, merged = false, merge = landing) => ({
   head: { sha: head, ref: "feature" }, base: { sha: base, ref: "main", repo }, merge_commit_sha: merged ? merge : null });
 const live = new Map<number, ReturnType<typeof pr>>();
 const realFetch = globalThis.fetch;
+let outage = false;
 globalThis.fetch = async input => {
   const { pathname } = new URL(String(input));
   if (pathname.endsWith("/access_tokens")) return Response.json({ token: "fixture", expires_at: "2099-01-01" });
@@ -39,6 +41,8 @@ globalThis.fetch = async input => {
   if (pathname.includes("/git/commits/")) return Response.json({ parents: [{ sha: base }] });
   if (pathname.endsWith("/files")) return Response.json([]);
   const number = Number(pathname.match(/\/pulls\/(\d+)$/)?.[1]);
+  if (number === 404) return new Response("Not found", { status: 404 });
+  if (outage && live.has(number)) return new Response("Unavailable", { status: 503 });
   if (live.has(number)) return Response.json(live.get(number));
   throw new Error("Unexpected request " + pathname);
 };
@@ -57,6 +61,7 @@ async function change(action: string, value: ReturnType<typeof pr>) {
 async function request(number: number, comment: number, body = "/review") {
   await webhook("issue_comment", { action: "created", issue: { number, pull_request: {} }, sender: { type: "User" },
     comment: { id: comment, body, user: { login: "student" }, author_association: "MEMBER" } });
+  await drainReviewCommands();
 }
 const jobs = (number: number) => db.prepare(`SELECT j.id,j.status,j.payload FROM review_jobs j JOIN pull_requests p ON p.id=j.pull_request_id
   WHERE p.project_id=? AND p.number=? AND j.kind='commit' ORDER BY j.id`).all(projectId, number);
@@ -69,7 +74,15 @@ try {
   await change("synchronize", pr(1, updated));
   await request(1, 100, "Подскажите, когда писать /review?");
   assert.equal(jobs(1).length, 0, "opening and updating a PR do not queue paid reviews");
+  outage = true;
   await request(1, 101);
+  assert.equal(jobs(1).length, 0);
+  assert.equal(db.prepare("SELECT attempts FROM pending_review_commands WHERE comment_id=101").get()?.attempts, 1);
+  outage = false;
+  db.exec("UPDATE pending_review_commands SET retry_at=datetime('now')");
+  await drainReviewCommands();
+  assert.equal(jobs(1).length, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM pending_review_commands").get()?.n, 0);
   await request(1, 101);
   await request(1, 102);
   const advanced = pr(1, updated);
@@ -163,6 +176,16 @@ try {
   await change("closed", pr(3, initial, true, initial));
   assert.equal(ready()?.id, manual.id, "a matching manual review can use the merge reserve");
   admitPipelineDailyCall(manual.id, 31000);
+  await request(404, 40401);
+  for (let i=0; i<6; i++) {
+    db.exec("UPDATE pending_review_commands SET retry_at=datetime('now') WHERE retry_at IS NOT NULL");
+    await drainReviewCommands();
+  }
+  const rejected = db.prepare("SELECT * FROM pending_review_commands WHERE comment_id=40401").get()!;
+  assert.equal(rejected.attempts, 6);
+  assert.equal(rejected.retry_at, null);
+  assert.match(String(rejected.last_error), /404/);
+  assert.equal(jobs(404).length, 0);
   console.log("ok requested reviews: signed commands, pinned started review, cutoff, five starts, merge fallback and budget reserve");
 } finally {
   globalThis.fetch = realFetch;

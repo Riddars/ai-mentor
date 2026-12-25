@@ -41,6 +41,7 @@ import {
   takeOverviewRequest,
   hasJobForHead,
   getProjectByRepo,
+  getProject,
   hasSuccessfulCommitAnalysis,
   loadOpenFindings,
   pendingPrFixes,
@@ -637,6 +638,40 @@ async function fetchLivePullRequest(
   );
 }
 
+// Persist only the signed command fields needed to re-run the existing authorization and snapshot checks.
+export function saveReviewCommand(projectId: number, number: number, installation: number,
+  comment: Parameters<typeof requestPullRequestReview>[3]) {
+  if (!Number.isSafeInteger(comment.id) || comment.id <= 0 || !comment.user?.login || comment.user.type === "Bot") return;
+  getDb().prepare(`INSERT INTO pending_review_commands(comment_id,project_id,pr_number,installation_id,login,association)
+    SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM github_events WHERE delivery_id=?)
+    ON CONFLICT(comment_id) DO NOTHING`).run(comment.id, projectId, number, installation, comment.user.login,
+      comment.author_association ?? null, 'review-command:' + comment.id);
+}
+
+export async function drainReviewCommands() {
+  if (automaticPrReview() || getConfig().reviewer !== "llm") return;
+  const db = getDb();
+  const due = db.prepare(`SELECT * FROM pending_review_commands WHERE retry_at <= datetime('now')
+    ORDER BY retry_at,comment_id LIMIT 10`).all();
+  for (const row of due) {
+    const project = getProject(Number(row.project_id));
+    if (!project) continue;
+    const id = Number(row.comment_id), prNumber = Number(row.pr_number);
+    try {
+      await withPrLock({ ...project, prNumber }, () => requestPullRequestReview(project, prNumber, Number(row.installation_id),
+        { id, user: { login: String(row.login) }, author_association: row.association === null ? undefined : String(row.association) }));
+      db.prepare("DELETE FROM pending_review_commands WHERE comment_id=?").run(id);
+    } catch (error) {
+      // Five retries over 15.5 minutes. NULL leaves a durable diagnostic without polling forever.
+      const retry = Number(row.attempts) < 5 ? "+" + 30 * 2 ** Number(row.attempts) + " seconds" : null;
+      const reason = error instanceof Error ? error.message.split(" {")[0].slice(0, 200) : "request_failed";
+      db.prepare("UPDATE pending_review_commands SET attempts=attempts+1,last_error=?,retry_at=datetime('now',?) WHERE comment_id=?")
+        .run(reason, retry, id);
+      console.warn(`[queue] review command ${id}: ${retry ?? "retries exhausted"}`, reason);
+    }
+  }
+}
+
 export async function requestPullRequestReview(
   project: { id: number; owner: string; repo: string }, prNumber: number, installationId: number,
   comment: { id: number; user?: { login?: string; type?: string }; author_association?: string },
@@ -656,13 +691,13 @@ export async function requestPullRequestReview(
     : live.merged ? "merged" : live.state !== "open" ? "closed" : live.draft ? "draft" : undefined;
   const headSha = live.head.sha;
   if (!unavailable && !headSha) throw new Error("Review request has no PR head");
-  if (!unavailable && headSha) supersedeUnstartedRequests(prId, headSha);
   const snapshot = !unavailable && headSha ? await captureReviewSnapshot({ ...destination, headSha }, live) : undefined;
   const duplicate = snapshot && headSha ? snapshotCandidates(prId, headSha).find(job =>
     job.snapshot?.mergeBase === snapshot.mergeBase) : undefined;
   const retryAt = !unavailable && !duplicate ? requestedReviewLimit(prId) : undefined;
   saveReviewResult(() => {
     if (!recordEventOnce(eventKey, "issue_comment", "review")) return;
+    if (!unavailable && headSha) supersedeUnstartedRequests(prId, headSha);
     if (unavailable) enqueueRequestedReviewStatus(prId, destination, { phase: "unavailable", commentId: comment.id, reason: unavailable });
     else if (duplicate) enqueueRequestedReviewStatus(prId, destination, { phase: "duplicate", commentId: comment.id,
       headSha: headSha!, jobId: duplicate.id, reviewKey: duplicate.status === "done" ? duplicate.key ?? undefined : undefined });

@@ -2,14 +2,14 @@ import { open, readdir, readFile, realpath, stat, writeFile } from "node:fs/prom
 import { join, relative, sep } from "node:path";
 import { hashText, type ContextSource } from "./context-parts";
 import { notebookCells } from "./notebook";
-import { pathContentExclusion, snapshotExclusion } from "./snapshot-policy";
+import { pathContentExclusion, projectExclusion, snapshotExclusion } from "./snapshot-policy";
 
 export interface RepositoryInventory {
   sources: ContextSource[];
   excluded: Array<{ path: string; reason: string; bytes?: number }>;
 }
 /** scratch must be outside root; the caller owns its lifecycle. No repository content executes. */
-export async function repositoryInventory(root: string, revision: string, scratch: string): Promise<RepositoryInventory> {
+export async function repositoryInventory(root: string, revision: string, scratch: string, legacyMap = false): Promise<RepositoryInventory> {
   const realRoot = await realpath(root);
   const realScratch = await realpath(scratch);
   if (realScratch === realRoot || realScratch.startsWith(realRoot + sep)) throw new Error("Inventory scratch must be outside repository");
@@ -30,10 +30,10 @@ export async function repositoryInventory(root: string, revision: string, scratc
   };
   await walk(realRoot);
   for (const path of paths.sort()) {
-    const reason = snapshotExclusion(path);
     const full = await realpath(join(realRoot, path));
     if (!full.startsWith(realRoot + sep)) throw new Error("Inventory path escaped repository");
     const bytes = (await stat(full)).size;
+    const reason = legacyMap ? snapshotExclusion(path) : projectExclusion(path, bytes);
     if (!reason && bytes > 50 * 1024 * 1024) throw new Error(`incomplete_snapshot: file exceeds safe loading limit: ${path}`);
     let text: string;
     let originalHash: string;

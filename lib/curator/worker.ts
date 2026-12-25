@@ -16,12 +16,13 @@ import { blockedPipelineConfiguration, PipelineWaitError, hasSavedPipelineFinal,
 import { executeProjectAuditJob } from "./project-audit";
 import { syncProjectFindingsIssues } from "./project-findings-issue";
 import { completedAudit } from "./project-audit-store";
-import { executeOverviewJob, overviewTokenLimit, startOverview, type OverviewPayload } from "@/lib/curator/overview";
+import { executeOverviewJob, overviewTokenLimit, snapshotBlockedAt, startOverview, type OverviewPayload } from "@/lib/curator/overview";
 import {
   concludeCheck,
   concludeUnreviewedCheck,
   CheckUpdateError,
   executeCommitJob,
+  drainReviewCommands,
   handlePullRequestClosed,
   queueSettings,
   reportReviewFailure,
@@ -432,7 +433,7 @@ const gapSeen = new Map<number, string>();
  */
 async function checkMemoryGap(project: { id: number; owner: string; repo: string }, installationId: number): Promise<void> {
   const { gap, head, initial } = await memoryGap(project, installationId);
-  if (!gap) {
+  if (!gap || snapshotBlockedAt(project.id, head)) {
     gapSeen.delete(project.id);
     return;
   }
@@ -576,6 +577,7 @@ export async function deliverReviewNotification(effect: ReviewNotification, prId
   else await concludeUnreviewedCheck(effect, effect.checkRunId, effect.summary);
 }
 
+const scheduleCommands = backgroundReviewTask("review commands", TICK_MS, drainReviewCommands);
 const scheduleDeadlines = backgroundReviewTask("overdue checks", TICK_MS, concludeOverdue);
 const schedulePauses = backgroundReviewTask("pause notifications", TICK_MS, retryPauseNotifications);
 const scheduleNotifications = backgroundReviewTask("review notifications", TICK_MS, () => drainReviewNotifications(deliverReviewNotification));
@@ -610,6 +612,7 @@ async function tick(): Promise<void> {
     }
   }
 
+  scheduleCommands();
   scheduleDeadlines();
   schedulePauses();
   scheduleNotifications();

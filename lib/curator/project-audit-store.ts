@@ -1,7 +1,7 @@
 import { getDb } from "@/lib/db";
 import { hashText } from "./context-parts";
 import { ACTIVE_PROJECT_ANALYSIS, ensureOverviewPullRequest, saveReviewResult, type JobStatus } from "./store";
-import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
+import { SNAPSHOT_POLICY_VERSION, PROJECT_SNAPSHOT_VERSION } from "./snapshot-policy";
 
 export const AUDIT_VERSION = "project-audit-v1";
 export const projectAuditEnabled = () => process.env.PROJECT_AUDIT_ENABLED === "true";
@@ -14,7 +14,7 @@ export function latestProjectMap(projectId: number): ProjectMap | null {
   return hasCurrentMapPolicy(map) ? map : null;
 }
 export function hasCurrentMapPolicy(map: ProjectMap | null): map is ProjectMap {
-  return map !== null && JSON.parse(map.manifest).version === SNAPSHOT_POLICY_VERSION;
+  return map !== null && [SNAPSHOT_POLICY_VERSION, PROJECT_SNAPSHOT_VERSION].includes(JSON.parse(map.manifest).version);
 }
 export function auditMap(jobId: number): ProjectMap {
   const row = getDb().prepare(`SELECT m.id,m.project_id AS projectId,m.job_id AS jobId,m.analysis_id AS analysisId,m.sha,m.body,m.manifest

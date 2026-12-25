@@ -1,6 +1,7 @@
+import { SnapshotBlocked } from "@/lib/agent/text-snapshot";
 import { getDb } from "@/lib/db";
 import { saveProjectMap } from "./project-audit-store";
-import { SNAPSHOT_POLICY_VERSION } from "./snapshot-policy";
+import { PROJECT_SNAPSHOT_VERSION } from "./snapshot-policy";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
 import { githubRequest } from "@/lib/github/api";
@@ -60,6 +61,13 @@ export function overviewTokenLimit(): number {
 }
 
 const ISSUE_TITLE = "Обзор проекта (AI Curator)";
+
+export function snapshotBlockedAt(projectId: number, head: string): boolean {
+  const last = getDb().prepare(`SELECT json_extract(j.payload,'$.blockedSnapshot') AS blocked
+    FROM review_jobs j JOIN pull_requests p ON j.pull_request_id=p.id
+    WHERE p.project_id=? AND j.kind='overview' AND j.status!='superseded' ORDER BY j.id DESC LIMIT 1`).get(projectId);
+  return last?.blocked === PROJECT_SNAPSHOT_VERSION + ":" + head;
+}
 
 /**
  * Queue an overview; a person's request, a resume or a merged PR whose review asked for it skip
@@ -160,7 +168,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
     recordJobEvent(job.id, { type: "job_finished", reason: "superseded", oldSha: previous.sha, headSha });
     return { quality: "failed", reason: "superseded" };
   }
-  const checkpoint = previous && previous.policy !== SNAPSHOT_POLICY_VERSION ? { ...previous, evidence: "", research: undefined } : previous;
+  const checkpoint = previous && previous.policy !== PROJECT_SNAPSHOT_VERSION ? { ...previous, evidence: "", research: undefined } : previous;
   const used = checkpoint?.spent ?? 0;
   const priorBudget = checkpoint?.budget;
   const interruptedCalls = priorBudget?.calls.filter(call => call.status === "started") ?? [];
@@ -212,7 +220,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
   };
   const persistCheckpoint = (research = diagnostics?.research, evidence = research?.notes ?? checkpoint?.evidence ?? "") => {
     const snapshot = budget.snapshot();
-    const value = JSON.stringify({ version: 1, policy: SNAPSHOT_POLICY_VERSION, sha: headSha, spent: snapshot.spent.input + snapshot.spent.output,
+    const value = JSON.stringify({ version: 1, policy: PROJECT_SNAPSHOT_VERSION, sha: headSha, spent: snapshot.spent.input + snapshot.spent.output,
       evidence, research, budget: snapshot });
     getDb().prepare("UPDATE review_jobs SET payload=json_set(payload,'$.checkpoint',json(?)) WHERE id=? AND status='running'").run(value, job.id);
   };
@@ -291,7 +299,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
           if (parsed.notes) setAnalysisComment(id, parsed.notes);
           return;
         }
-        const verified = await verifyFindings(parsed, root, undefined, { budget, onEvent });
+        const verified = await verifyFindings(parsed, root, undefined, { budget, onEvent }, true);
         verification = { checked: verified.checked, dropped: verified.dropped };
         persistCheckpoint();
         result = { quality: "complete", reason: "completed" };
@@ -326,7 +334,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
             { notesId: publicationNotesId });
           if (initialMapMode === "parts" && diagnostics?.snapshot?.included) {
             saveProjectMap(project.id, job.id, analysisId, headSha, parsed.notes || "", {
-              version: SNAPSHOT_POLICY_VERSION,
+              version: PROJECT_SNAPSHOT_VERSION,
               included: diagnostics.snapshot.included, excluded: diagnostics.snapshot.excluded,
             }, payload.reason === "initial" || payload.reason === "manual");
           }
@@ -346,6 +354,16 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
     }
     persistCheckpoint();
     if (stagedJobPublication(job.id)) throw error;
+    if (error instanceof SnapshotBlocked) {
+      // Only a deterministic tree/size failure is sticky. A manual request always bypasses it.
+      result = { quality: "failed", reason: "incomplete_snapshot" };
+      return saveReviewResult(() => {
+        getDb().prepare("UPDATE review_jobs SET payload=json_set(payload,'$.blockedSnapshot',?) WHERE id=?")
+          .run(PROJECT_SNAPSHOT_VERSION + ":" + headSha, job.id);
+        result.analysisId = record("error", { rawResponse: error.message, summary: error.message });
+        return result;
+      });
+    }
     result = { quality: "failed", reason: error instanceof ExecutionBudgetError || error instanceof AgentProcessError
       ? error.reason : diagnostics?.reason ?? "process_failure" };
     if (initialMapMode === "parts") {

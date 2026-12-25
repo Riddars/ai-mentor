@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { listRepoFiles } from "@/lib/agent/workspace";
 import type { AgentRun } from "@/lib/agent/run";
-import { snapshotExclusion } from "./snapshot-policy";
+import { projectExclusion } from "./snapshot-policy";
 export { snapshotExclusion } from "./snapshot-policy";
 import { notebookCells } from "@/lib/curator/notebook";
 import { initialMapPrompt } from "@/lib/curator/prompts";
@@ -16,7 +16,7 @@ export async function buildInitialSnapshot(root: string) {
   const blocks: string[] = [];
   let chars = 0;
   for (const file of await listRepoFiles(root)) {
-    const reason = snapshotExclusion(file.path);
+    const reason = projectExclusion(file.path, file.size);
     if (reason) { excluded.push({ path: file.path, reason, bytes: file.size }); continue; }
     if (file.size > 2_000_000) throw new Error(`Snapshot text file too large; nothing was truncated: ${file.path}`);
     const bytes = await readFile(join(root, file.path));

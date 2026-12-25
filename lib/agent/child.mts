@@ -15,6 +15,8 @@ async function handle(request: AgentRequest): Promise<AgentReply> {
   await mkdir(request.root, { recursive: true });
   const extracted = await extractTarball(request.tarPath, request.root);
   if (request.partialCopy) extracted.stoppedOn = request.partialCopy;
+  if (request.overview && (extracted.stoppedOn || extracted.skipped.length))
+    throw new Error("incomplete_snapshot: " + (extracted.stoppedOn ?? extracted.skipped[0].path));
   const files = await listRepoFiles(request.root);
   const related = await relatedFiles(request.root, request.changed, files);
   const { models, model } = openAICompatibleModel(request.model);

@@ -7,12 +7,13 @@ import { verifySignature } from "@/lib/github/verify";
 import { CHECK_NAME, concludeCheckRun, createCheckRun } from "@/lib/github/checks";
 import { isProjectMember } from "@/lib/github/members";
 import { handlePullRequest } from "@/lib/curator/simulate";
-import { handlePullRequestClosed, requestPullRequestReview, startCommitReview, type ClosedPullRequest } from "@/lib/curator/review";
+import { handlePullRequestClosed, saveReviewCommand, startCommitReview, type ClosedPullRequest } from "@/lib/curator/review";
 import { reviewCommand } from "@/lib/curator/requested-review";
 import { acknowledgePullRequest } from "@/lib/curator/acknowledgements";
 import {
   findProjectForRepository,
   recordProjectActivity,
+  saveReviewResult,
   forgetEvent,
   recordEventOnce,
   removeParticipant,
@@ -47,7 +48,10 @@ export async function POST(req: Request) {
   // Идемпотентность на входе: память ведёт только llm-ревьюер, поэтому и дедуп
   // доставок держим там же. Повторную доставку того же события молча пропускаем.
   const dedup = config.reviewer === "llm" && deliveryId ? deliveryId : null;
-  if (dedup) {
+  const command = event === "issue_comment" && config.reviewer === "llm" && !automaticPrReview() &&
+    payload.action === "created" && payload.issue?.pull_request && payload.sender?.type !== "Bot" &&
+    reviewCommand(payload.comment?.body);
+  if (dedup && !command) {
     const isNew = recordEventOnce(dedup, event, payload.action ?? null);
     if (!isNew) {
       return Response.json({ ok: true, duplicate: true });
@@ -56,7 +60,7 @@ export async function POST(req: Request) {
   // On a 500, forget the delivery so a manual redelivery is not treated as a duplicate.
   const failed = (message: string, error: unknown) => {
     console.error(`[webhook] ${message}:`, error);
-    if (dedup) forgetEvent(dedup);
+    if (dedup && !command) forgetEvent(dedup);
     return new Response("Handler error", { status: 500 });
   };
 
@@ -89,11 +93,12 @@ export async function POST(req: Request) {
 
   if (isComment) {
     const prNumber = payload.issue?.number, installationId = payload.installation?.id;
-    if (!automaticPrReview() && config.reviewer === "llm" && payload.action === "created" && payload.issue?.pull_request &&
-        Number.isSafeInteger(prNumber) && prNumber > 0 && Number.isSafeInteger(installationId) && installationId > 0 &&
-        payload.sender?.type !== "Bot" && reviewCommand(payload.comment?.body)) {
+    if (command && Number.isSafeInteger(prNumber) && prNumber > 0 && Number.isSafeInteger(installationId) && installationId > 0) {
       try {
-        await withPrLock({ ...project, prNumber }, () => requestPullRequestReview(project, prNumber, installationId, payload.comment));
+        saveReviewResult(() => {
+          if (dedup && !recordEventOnce(dedup, event, payload.action)) return;
+          saveReviewCommand(project.id, prNumber, installationId, payload.comment);
+        });
       } catch (error) {
         return failed("failed to handle a review request", error);
       }

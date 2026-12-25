@@ -52,6 +52,8 @@ export async function executeProjectAuditJob(job: ReviewJob, cacheOnly = false, 
   if (!project) throw new Error("Project does not exist");
   const map = auditMap(job.id);
   if (!hasCurrentMapPolicy(map)) return { quality: "failed", reason: "superseded" };
+  const version = JSON.parse(map.manifest).version;
+  const legacyMap = version === SNAPSHOT_POLICY_VERSION;
   let maximum: number, timeout: number, contextTokens: number, fallbackContextTokens: number;
   try {
     maximum = positive("PROJECT_AUDIT_TOKENS_PER_RUN", 950000);
@@ -84,8 +86,8 @@ export async function executeProjectAuditJob(job: ReviewJob, cacheOnly = false, 
     await (deps.withCopy ?? withRepositoryCopy)({ owner: project.owner, repo: project.repo, installationId, headSha: map.sha }, budget, async root => {
       const scratch = await mkdtemp(join(tmpdir(), "curator-audit-views-"));
       try {
-        const inventory = await repositoryInventory(root, map.sha, scratch);
-        const manifest = { version: SNAPSHOT_POLICY_VERSION, included: inventory.sources.map(s => ({ path: s.path, bytes: s.bytes, id: s.id, originalHash: s.originalHash,
+        const inventory = await repositoryInventory(root, map.sha, scratch, legacyMap);
+        const manifest = { version, included: inventory.sources.map(s => ({ path: s.path, bytes: s.bytes, id: s.id, originalHash: s.originalHash,
           viewHash: s.viewHash, transformation: s.transformation, kind: s.kind })), excluded: inventory.excluded };
         if (hashText(JSON.stringify(manifest)) !== hashText(map.manifest)) throw new Error("incomplete_snapshot: map and audit file manifests differ");
         const requirements: Record<string, string> = {};
@@ -125,7 +127,7 @@ export async function executeProjectAuditJob(job: ReviewJob, cacheOnly = false, 
         }
         throw new PipelineWaitError("history_changed", "retryable");
       } finally { await rm(scratch, { recursive: true, force: true }); }
-    });
+    }, legacyMap);
     return { quality: "complete", analysisId: completedAudit(job.id)! };
   } catch (error) {
     const failure = pipelineFailure(error);

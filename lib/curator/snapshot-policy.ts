@@ -1,5 +1,15 @@
 import { fileKind } from "./file-policy";
+// Shared PR configuration must stay stable when only project collection changes.
 export const SNAPSHOT_POLICY_VERSION = "snapshot-files-v3";
+export const PROJECT_SNAPSHOT_VERSION = "snapshot-files-v4";
+
+/** Additional reports for project overviews only. PR review keeps its own policy. */
+export function projectExclusion(path: string, bytes: number): string | null {
+  if (/(?:^|\/)results\/(?:audit|metrics)\.json$/i.test(path) && !pathContentExclusion(path) && fileKind(path) === "text") {
+    return bytes <= 192 * 1024 ? null : "JSON report exceeds 192 KiB";
+  }
+  return snapshotExclusion(path);
+}
 
 const REVIEWABLE_EXTENSION = /\.(?:py|pyi|pyx|pxd|r|rmd|qmd|jl|m|js|jsx|mjs|cjs|ts|tsx|mts|cts|c|h|cc|cpp|cxx|hh|hpp|hxx|cu|cuh|f|f90|f95|f03|f08|go|rs|java|kt|kts|scala|cs|fs|fsx|swift|rb|php|lua|pl|pm|sh|bash|zsh|ps1|bat|cmd|sql|nf|smk|wdl|cwl|css|scss|sass|less|vue|svelte|md|mdx|rst|adoc|tex|yaml|yml|toml|ini|cfg|cmake|proto|ipynb)$/i;
 const REVIEWABLE_NAME = /^(?:readme(?:\.txt)?|changelog(?:\.txt)?|license(?:\.txt)?|dockerfile(?:\.[^/]+)?|containerfile|makefile|gnumakefile|cmakelists\.txt|snakefile|requirements(?:-[^/]+)?\.txt|nextflow\.config|package\.json|tsconfig(?:\.[^/]+)?\.json|jsconfig\.json|composer\.json|pom\.xml|nuget\.config)$/i;
