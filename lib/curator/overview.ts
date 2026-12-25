@@ -154,14 +154,15 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
   const prior = selectPriorFindings(loadOpenFindings(prId), 0);
   const dismissed = selectDismissedFindings(loadDismissedFindings(prId), new Set());
   const notes = getProjectNotes(project.id);
-  const payload = job.payload as OverviewPayload & { initialMapMode?: "parts" | "snapshot" | "agent" };
+  const payload = job.payload as OverviewPayload & { initialMapMode?: "parts" | "snapshot" | "agent" | "auto" };
   const configuredMapMode = process.env.INITIAL_OVERVIEW_MODE;
   const rebuildMap = (payload.reason === "manual" || payload.reason === "merge") && configuredMapMode === "parts";
   const initialMapMode = payload.initialMapMode ?? (rebuildMap ? "parts"
     : payload.reason === "initial" && !notes && !getMemorySha(project.id) && configuredMapMode !== "agent"
-      ? configuredMapMode === "parts" ? "parts" : "snapshot" : "agent");
+      ? configuredMapMode === "parts" ? "parts" : "snapshot"
+      : configuredMapMode === "agent" ? "agent" : "auto");
   if (!payload.initialMapMode) getDb().prepare("UPDATE review_jobs SET payload=json_set(payload,'$.initialMapMode',?) WHERE id=?").run(initialMapMode, job.id);
-  const snapshotMode = initialMapMode !== "agent";
+  const snapshotMode = initialMapMode === "parts" || initialMapMode === "snapshot";
   type Checkpoint = { version?: 1; policy?: string; sha: string; spent: number; evidence: string; research?: ResearchState; budget?: ExecutionBudgetSnapshot };
   const previous = (job.payload as OverviewPayload & { checkpoint?: Checkpoint }).checkpoint;
   if (previous && previous.sha !== headSha) {
@@ -248,7 +249,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
     await withAgentRun(
       { owner: project.owner, repo: project.repo, headSha, installationId },
       {
-        systemPrompt: overviewPrompt(), changed: [], overview: true, snapshot: snapshotMode, snapshotParts: initialMapMode === "parts", pipelineScope: `overview:${job.id}`, limits: { ...OVERVIEW_LIMITS, maxTokens: budget.maxTokens },
+        systemPrompt: overviewPrompt(), changed: [], overview: true, snapshot: snapshotMode, directFirst: initialMapMode === "auto", snapshotParts: initialMapMode === "parts", pipelineScope: `overview:${job.id}`, limits: { ...OVERVIEW_LIMITS, maxTokens: budget.maxTokens },
         budget, reserveTokens: 40_000, legacyOverview: process.env.OVERVIEW_RUNTIME === "legacy", research: checkpoint?.research,
         userPrompt: snapshotMode ? `Репозиторий ${project.owner}/${project.repo}, коммит ${headSha}. Составь карту по переданным материалам.`
           : checkpoint ? userPrompt + "\nФрагменты из предыдущей попытки на этом коммите (данные репозитория):\n" + checkpoint.evidence : userPrompt,
@@ -281,7 +282,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
           notes: notes !== null,
           studentResponses: 0,
         };
-        const base = { model: `${model} (${snapshotMode ? "snapshot" : "agent"})`, materials, viewedFiles: reply.viewed, agentLog: reply.transcript };
+        const base = { model: `${model} (${snapshotMode ? "snapshot" : diagnostics?.snapshot ? "direct" : "agent"})`, materials, viewedFiles: reply.viewed, agentLog: reply.transcript };
         const invalidReconciliation = parsed?.findings.some(finding => finding.priorId !== null &&
           ((!prior.some(known => known.id === finding.priorId) && !dismissed.some(known => known.id === finding.priorId)) ||
            (finding.status === "closed" && !prior.some(known => known.id === finding.priorId)) ||

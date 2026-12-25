@@ -23,8 +23,9 @@ export function reviewPrompt(): string {
 }
 
 /** System prompt of a full project overview. */
-export function overviewPrompt(): string {
+export function overviewPrompt(direct = false): string {
   return render("overview", {
+    access: direct ? "Все отобранные файлы переданы целиком в сообщении. Инструментов нет. Проверь основные цепочки и основания выводов по этим файлам и верни итоговый JSON." : render("overview-tools"),
     statuses: '"open" | "closed" | "reopened"',
     tail: '"notes": "полный текст заметок о проекте"',
   });

@@ -34,12 +34,23 @@ try {
   assert.equal(result.reply.steps, 1);
   assert.equal(result.reply.viewed.length, 3);
   assert.equal(events.length, 1);
+  const direct = await runInitialMap(root, "prior #42", new ExecutionBudget({ maxTokens: 950000, deadlineAt: Date.now() + 60000 }),
+    () => {}, async messages => {
+      assert.ok(!messages[0].content.includes("finish_overview"));
+      assert.ok(messages[0].content.includes("prior_id"));
+      assert.ok(messages[1].content.includes("prior #42") && messages[1].content.includes(source));
+      return { content: "{}", provider: "fixture", model: "fixture", usage: { input: 100, output: 10 } };
+    }, true);
+  assert.equal(direct.reply.toolCalls, 0);
   process.env.INITIAL_MAP_CONTEXT_TOKENS = "16000";
   await writeFile(join(root, "src", "large.ts"), "x".repeat(60000));
   let called = false;
   await assert.rejects(runInitialMap(root, "map", new ExecutionBudget({ maxTokens: 950000, deadlineAt: Date.now() + 60000 }), () => {}, async () => {
     called = true; throw new Error("must not call provider");
   }), /does not fit/);
+  await assert.rejects(runInitialMap(root, "review", new ExecutionBudget({ maxTokens: 950000, deadlineAt: Date.now() + 60000 }), () => {}, async () => {
+    called = true; throw new Error("must not call provider");
+  }, true), /exceeds context/);
   assert.equal(called, false, "oversized input is rejected before any paid call");
   console.log("ok initial map: full source once, excluded data/secrets/generated files, notebook cells, one no-tool request, context overflow rejected before dispatch");
 } finally { delete process.env.INITIAL_MAP_CONTEXT_TOKENS; await rm(root, { recursive: true, force: true }); }

@@ -228,7 +228,7 @@ export async function withRepositoryCopy<T>(target: AgentTarget, budget: Executi
  */
 export async function withAgentRun<T>(
   target: AgentTarget,
-  input: { systemPrompt: string; userPrompt: string; changed: string[]; overview?: boolean; snapshot?: boolean; snapshotParts?: boolean; pipelineScope?: string; legacyOverview?: boolean; research?: ResearchState; onProgress?: (progress: AgentProgress) => void; limits?: AgentLimitsSpec; budget?: ExecutionBudget; reserveTokens?: number },
+  input: { systemPrompt: string; userPrompt: string; changed: string[]; overview?: boolean; directFirst?: boolean; snapshot?: boolean; snapshotParts?: boolean; pipelineScope?: string; legacyOverview?: boolean; research?: ResearchState; onProgress?: (progress: AgentProgress) => void; limits?: AgentLimitsSpec; budget?: ExecutionBudget; reserveTokens?: number },
   consume: (run: AgentRun, root: string) => Promise<T>,
   isCurrent?: () => boolean,
 ): Promise<T> {
@@ -238,11 +238,11 @@ export async function withAgentRun<T>(
     const tarPath = join(dir, "repo.tar.gz");
     const root = join(dir, "repo");
     const partialCopy = await prepareRepositoryArchive(target, tarPath, input.overview, input.budget);
-    if (input.snapshot) {
+    if (input.snapshot || input.directFirst) {
       if (!input.overview || !input.budget) throw new Error("Initial snapshot requires overview mode and a shared budget");
       const { extractTarball } = await import("@/lib/agent/workspace");
       const { mkdir } = await import("node:fs/promises");
-      const { runInitialMap, snapshotExclusion } = await import("@/lib/curator/initial-map");
+      const { runInitialMap, snapshotExclusion, SnapshotTooLarge } = await import("@/lib/curator/initial-map");
       await mkdir(root, { recursive: true });
       const extracted = await extractTarball(tarPath, root);
       if (partialCopy || extracted.stoppedOn) throw new Error("Incomplete repository snapshot: " + (partialCopy || extracted.stoppedOn));
@@ -251,12 +251,24 @@ export async function withAgentRun<T>(
       const progress = (event: Record<string, unknown>) => input.onProgress?.({
         type: "progress", tokensIn: input.budget!.spent.input, tokensOut: input.budget!.spent.output, event,
       });
-      const completed = input.snapshotParts
-        ? await (await import("@/lib/curator/map-pipeline")).runMapPipeline(root, input.userPrompt, input.budget, progress, {
-          revision: target.headSha, scope: input.pipelineScope,
-        })
-        : await runInitialMap(root, input.userPrompt, input.budget, progress);
-      return await consume(completed, root);
+      if (input.directFirst) {
+        const completed = await runInitialMap(root, input.userPrompt, input.budget, progress, undefined, true)
+          .catch(error => {
+            if (!(error instanceof SnapshotTooLarge)) throw error;
+            progress({ type: "overview_agent_fallback", reason: error.message });
+            return null;
+          });
+        if (completed) return await consume(completed, root);
+        // The agent extracts its own clean workspace.
+        await rm(root, { recursive: true });
+      } else {
+        const completed = input.snapshotParts
+          ? await (await import("@/lib/curator/map-pipeline")).runMapPipeline(root, input.userPrompt, input.budget, progress, {
+            revision: target.headSha, scope: input.pipelineScope,
+          })
+          : await runInitialMap(root, input.userPrompt, input.budget, progress);
+        return await consume(completed, root);
+      }
     }
     const configured = input.limits ?? agentLimits();
     const limits = input.budget ? { ...configured,
