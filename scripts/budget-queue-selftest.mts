@@ -37,6 +37,31 @@ function due(id: number) {
 const call = (id: string, reservedTokens: number) => ({ id, phase: "research" as const, model: "fixture", provider: "fixture",
   startedAt: Date.now(), inputTokens: 0, outputTokens: 0, usageSource: "unknown" as const, status: "started" as const, reservedTokens });
 try {
+  process.env.OVERVIEW_TOKENS_PER_RUN = "100000";
+  process.env.TOKENS_PER_DAY = "100000";
+  process.env.TOKENS_PER_PROJECT_DAY = "99999";
+  store.enqueueOverviewJob(project, { reason: "initial" }, false);
+  const overview = store.listDueJobs(1)[0];
+  const workerDeps = { ...deps, runCommit: async () => assert.fail() };
+  await runJob(overview, workerDeps);
+  assert.equal(store.getJobAttempts(overview.id).model, 0, "one token short must wait");
+  process.env.TOKENS_PER_PROJECT_DAY = "100000";
+  db.prepare("UPDATE review_jobs SET run_after=datetime('now') WHERE id=?").run(overview.id);
+  await runJob(due(overview.id), workerDeps);
+  assert.equal(store.getJobAttempts(overview.id).model, 1, "an overview may use the exact remaining allowance");
+  db.exec("SAVEPOINT interrupted");
+  const checkpoint = { spent: 0, budget: { unknownTokens: 10000, calls: [
+    { ...call("unknown", 10000), status: "unknown" }, call("pending", 20000),
+  ] } };
+  store.enqueueOverviewJob(project, { reason: "initial", checkpoint }, true);
+  const interrupted = store.listDueJobs(1)[0];
+  await runJob(interrupted, workerDeps);
+  assert.equal(store.getJobAttempts(interrupted.id).model, 1, "previous reservations leave 70000 for recovery");
+  db.exec("ROLLBACK TO interrupted; RELEASE interrupted");
+  delete process.env.OVERVIEW_TOKENS_PER_RUN;
+  process.env.TOKENS_PER_DAY = "1000";
+  process.env.TOKENS_PER_PROJECT_DAY = "800";
+
   const holder = createJob(holderProject, 1);
   assert.ok(store.markJobRunning(holder.jobId));
   const other = durablePipelineBudget(holder.jobId, 100000, 60000).budget;

@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ReviewRepository } from "@/lib/curator/pr-full-diff";
 import { reviewFileExclusion } from "@/lib/curator/snapshot-policy";
 import { notebookCells } from "@/lib/curator/notebook";
@@ -20,6 +21,14 @@ export interface ReadWholeFileResult {
 export function fileKey(file: Pick<ReadWholeFileResult, "path" | "revision" | "from" | "to">) {
   return JSON.stringify(file.from === undefined ? [file.path, file.revision] : [file.path, file.revision, file.from, file.to]);
 }
+function coveringRead(files: Iterable<ReadWholeFileResult>, path: string, revision: "head" | "base", from: number, to: number) {
+  const parts = [...files].filter(f => f.path === path && f.revision === revision && f.from !== undefined && f.to !== undefined);
+  for (const part of parts.sort((a, b) => a.from! - b.from!)) {
+    if (part.from! > from) return;
+    if (part.to! >= to) return part;
+    from = Math.max(from, part.to! + 1);
+  }
+}
 export interface WholeFileReaderOptions {
   repository: ReviewRepository;
   limits: ContextLimits;
@@ -41,7 +50,7 @@ export function fileHistory(available = new Map<string, ReadWholeFileResult>()) 
       for (let i = denied.length - 1; i >= 0; i--) {
         const d = denied[i];
         if (d.path === result.path && d.revision === result.revision && d.reason?.includes("exceeds_remaining_context") &&
-          (d.from === undefined || result.from === undefined || (result.from <= d.from && result.to! >= d.to!))) denied.splice(i, 1);
+          (d.from === undefined || result.from === undefined || coveringRead(available.values(), d.path, d.revision, d.from, d.to!))) denied.splice(i, 1);
       }
     } else {
       repeats++;
@@ -49,7 +58,24 @@ export function fileHistory(available = new Map<string, ReadWholeFileResult>()) 
     }
     return result;
   }
-  return { available, denied, remember, get stalled() { return repeats >= 2; } };
+  // Pi reports rejected arguments and blocked tool calls before the reader can record them.
+  function recordToolError(message: AgentMessage) {
+    if (message.role !== "toolResult" || message.toolName !== "read_file" || !message.isError) return false;
+    const first = message.content[0];
+    if (first?.type === "text" && first.text.trimStart().startsWith("{")) return false;
+    repeats++;
+    return true;
+  }
+  function restore(messages: AgentMessage[]) {
+    for (const message of messages) {
+      if (message.role !== "toolResult" || message.toolName !== "read_file" || recordToolError(message)) continue;
+      const text = message.content.map(c => c.type === "text" ? c.text : "").join("");
+      const result = JSON.parse(text) as ReadWholeFileResult;
+      if (result.status === "ok" && typeof result.text !== "string") throw new Error("Invalid file checkpoint");
+      remember(result);
+    }
+  }
+  return { available, denied, remember, restore, recordToolError, get stalled() { return repeats >= 2; } };
 }
 export function createWholeFileReader(options: WholeFileReaderOptions) {
   const history = fileHistory(options.available);
@@ -64,8 +90,8 @@ export function createWholeFileReader(options: WholeFileReaderOptions) {
       if (typeof path !== "string" || !["head", "base"].includes(revision)) return refuse("invalid_request");
       const exclusion = reviewFileExclusion(path, options.repository.changes);
       if (exclusion) return refuse(`${FILE_POLICY_DENIAL} (${exclusion})`);
-      const existing = available.get(fileKey({ path, revision })) ?? (from === undefined ? undefined :
-        [...available.values()].find(f => f.path === path && f.revision === revision && f.from !== undefined && f.from <= from && f.to! >= to!));
+      const existing = available.get(fileKey({ path, revision })) ??
+        (from === undefined ? undefined : coveringRead(available.values(), path, revision, from, to!));
       if (existing) return remember({ status: "already_available", path, revision, from, to, sha: existing.sha, blob: existing.blob, reason: "requested content already in conversation" });
       let file;
       try { file = await options.repository.readFile(path, revision); }
@@ -87,7 +113,8 @@ export function createWholeFileReader(options: WholeFileReaderOptions) {
         if (from > lines.length) return refuse("range_outside_file");
         result.from = from;
         result.to = Math.min(to, lines.length);
-        if (available.has(fileKey(result))) return remember({ status: "already_available", path, revision, from, to: result.to });
+        if (result.to < to && coveringRead(available.values(), path, revision, from, result.to))
+          return remember({ status: "already_available", path, revision, from, to: result.to });
         raw = lines.slice(from - 1, result.to).join("\n");
         result.text = raw;
       }

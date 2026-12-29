@@ -2,6 +2,7 @@ import { checkInactiveProjects, notifyPausedPullRequest, retryPauseNotifications
 import { removeStaleAgentDirs } from "@/lib/agent/run";
 import { backupDatabase, getDb } from "@/lib/db";
 import { parseDbDate } from "@/lib/format";
+import { resumedUnknownTokens, type ExecutionBudgetSnapshot } from "@/lib/llm/execution";
 import { automaticPrReview, getConfig } from "@/lib/config";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken, getRepoInstallationId } from "@/lib/github/auth";
@@ -276,13 +277,14 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
   const recent = recentAnalysesOfProject(job.projectId);
   // An overview starts only with room for its whole run left in the budgets. One a person asked
   // for (button, resume) is not held back by the project's budget, only by the service's.
-  const checkpoint = (job.payload as { checkpoint?: { spent?: unknown } } | null)?.checkpoint;
-  const spent = typeof checkpoint?.spent === "number" && Number.isFinite(checkpoint.spent) ? Math.max(0, checkpoint.spent) : 0;
-  const pipeline = job.payload as { reviewMode?: string; contextPipeline?: { budget?: { spent: { input: number; output: number }; unknownTokens: number } } };
+  const pipeline = job.payload as { reviewMode?: string };
   const contextReview = job.kind === "commit" && (pipeline.reviewMode ?? process.env.REVIEW_MODE) === "context";
-  let reserve = 0;
+  // New calls need a free token. Overviews reserve only what the run can still spend.
+  let reserve = 1;
   if (job.kind === "overview") {
-    try { reserve = Math.max(0, overviewTokenLimit() - spent); }
+    const checkpoint = (job.payload as { checkpoint?: { spent?: number; budget?: ExecutionBudgetSnapshot } }).checkpoint;
+    const spent = typeof checkpoint?.spent === "number" && Number.isFinite(checkpoint.spent) ? Math.max(0, checkpoint.spent) : 0;
+    try { reserve = Math.max(0, overviewTokenLimit() - spent - resumedUnknownTokens(checkpoint?.budget)); }
     catch {
       if (!markJobRunning(job.id)) return;
       const wait = blockedPipelineConfiguration(job.id);
@@ -295,9 +297,9 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
   const overLimit =
     recent.count >= settings.dailyLimit
       ? NOT_REVIEWED_LIMIT
-      : !asked && settings.projectDailyTokens > 0 && recentTokens(job.projectId) + pipelineDailyLiability(job.projectId) + reserve >= settings.projectDailyTokens
+      : !asked && settings.projectDailyTokens > 0 && recentTokens(job.projectId) + pipelineDailyLiability(job.projectId) + reserve > settings.projectDailyTokens
         ? NOT_REVIEWED_PROJECT_TOKENS
-        : settings.dailyTokens > 0 && recentTokens(null) + pipelineDailyLiability(null) + reserve >= settings.dailyTokens
+        : settings.dailyTokens > 0 && recentTokens(null) + pipelineDailyLiability(null) + reserve > settings.dailyTokens
           ? NOT_REVIEWED_TOKENS
           : null;
   const contextAudit = job.kind === "project_audit";
@@ -308,7 +310,7 @@ export async function runJob(job: ReviewJob, deps: WorkerDeps = realDeps): Promi
     return;
   }
   if (overLimit && !cacheOnly && contextReview && overLimit !== NOT_REVIEWED_LIMIT) {
-    parkPipelineBudget(job.id, job.projectId, { tokens: reserve + 1, ignoreProject: asked });
+    parkPipelineBudget(job.id, job.projectId, { tokens: reserve, ignoreProject: asked });
     return;
   }
   if (overLimit && !cacheOnly) {

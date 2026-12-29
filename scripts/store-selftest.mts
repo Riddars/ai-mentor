@@ -41,6 +41,7 @@ const changed = scope.changedLines([
 const file = (target: string, detail?: string): Location => ({ kind: "file", target, detail });
 check("scope: cited lines added by the PR → branch", scope.findingScope([file("src/train.py", "3")], changed, false) === "branch");
 check("scope: old lines of a changed file → project", scope.findingScope([file("src/train.py", "10-12")], changed, false) === "project");
+check("scope: large cited interval outside the patch", scope.findingScope([file("src/train.py", "23-1000000000")], changed, false) === "project");
 check("scope: untouched file → project", scope.findingScope([file("src/data.py", "5")], changed, false) === "project");
 check("scope: changed notebook → branch", scope.findingScope([file("notebooks/eda.ipynb", "40")], changed, false) === "branch");
 check("scope: no cited places → branch", scope.findingScope([{ kind: "other", target: "логика выводов" }], changed, false) === "branch");

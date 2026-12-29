@@ -71,14 +71,7 @@ export async function runPrContextAgent(options: PrContextAgentOptions): Promise
           isError: result.status === "denied", timestamp: Date.now() }] };
     }, futureReserve: () => options.futureReserve });
   // Replay results without billing or counting calls twice.
-  for (const message of options.checkpoint?.messages ?? []) {
-    if (message.role !== "toolResult" || message.toolName !== "read_file") continue;
-    try {
-      const value = JSON.parse(message.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("")) as ReadWholeFileResult;
-      if (value.status === "ok" && typeof value.text !== "string") throw new Error();
-      reader.remember(value);
-    } catch { throw new Error("Invalid full-file checkpoint"); }
-  }
+  reader.restore(options.checkpoint?.messages ?? []);
   const parameters = Type.Object({ from: Type.Optional(Type.Integer({ minimum: 1 })), to: Type.Optional(Type.Integer({ minimum: 1 })), path: Type.String(), revision: Type.Optional(Type.Union([Type.Literal("head"), Type.Literal("base")])) }, { additionalProperties: false });
   const tool: AgentTool<typeof parameters> = { name: "read_file", label: "Прочитать файл или строки",
     description: "Read tracked text at head (default) or base. Optional from and to: inclusive 1-based lines, maximum 500. For context overflow retry with a specific range.", parameters,
@@ -184,7 +177,10 @@ export async function runPrContextAgent(options: PrContextAgentOptions): Promise
       return undefined;
     },
   });
-  agent.subscribe(event => { if (event.type === "turn_end") { pendingToolResults.length = 0; options.onCheckpoint?.(snapshot()); } });
+  agent.subscribe(event => {
+    if (event.type === "message_end") reader.recordToolError(event.message);
+    if (event.type === "turn_end") { pendingToolResults.length = 0; options.onCheckpoint?.(snapshot()); }
+  });
   const timer = setTimeout(() => agent.abort(), Math.max(1, options.budget.remainingMs));
   try {
     const last = agent.state.messages.at(-1);

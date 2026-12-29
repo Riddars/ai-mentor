@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { githubRequest } from "@/lib/github/api";
 import { getInstallationToken, getRepoInstallationId } from "@/lib/github/auth";
 import { emptySpend } from "@/lib/llm/spend";
-import { ExecutionBudget, ExecutionBudgetError, type ExecutionBudgetSnapshot } from "@/lib/llm/execution";
+import { ExecutionBudget, ExecutionBudgetError, resumedUnknownTokens, type ExecutionBudgetSnapshot } from "@/lib/llm/execution";
 import type { AgentDiagnostics } from "@/lib/agent/protocol";
 import type { ResearchState } from "@/lib/agent/research";
 import type { OverviewJobResult } from "@/lib/curator/worker";
@@ -172,7 +172,6 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
   const checkpoint = previous && previous.policy !== PROJECT_SNAPSHOT_VERSION ? { ...previous, evidence: "", research: undefined } : previous;
   const used = checkpoint?.spent ?? 0;
   const priorBudget = checkpoint?.budget;
-  const interruptedCalls = priorBudget?.calls.filter(call => call.status === "started") ?? [];
   const cacheMaximum = Math.max(1, (priorBudget?.spent.input ?? used) + (priorBudget?.spent.output ?? 0) + (priorBudget?.unknownTokens ?? 0));
   let configuredMaximum: number;
   try { configuredMaximum = overviewTokenLimit(); } catch { throw blockedPipelineConfiguration(job.id); }
@@ -181,7 +180,7 @@ export async function executeOverviewJob(job: ReviewJob, cacheOnly = false): Pro
     maxToolCalls: OVERVIEW_LIMITS.maxToolCalls, maxOutputChars: 300_000,
     spent: priorBudget?.spent ?? { input: used, output: 0 },
     toolCalls: priorBudget?.toolCalls, outputChars: priorBudget?.outputChars,
-    unknownTokens: (priorBudget?.unknownTokens ?? 0) + interruptedCalls.reduce((sum, call) => sum + (call.reservedTokens ?? 0), 0),
+    unknownTokens: resumedUnknownTokens(priorBudget),
     calls: priorBudget?.calls.map(call => call.status === "started" ? { ...call, status: "unknown", usageSource: "unknown", completionReason: "interrupted" } : call),
     beforeCall(call) { if (initialMapMode === "parts") admitPipelineDailyCall(job.id, call.reservedTokens ?? 0, ["manual", "resume"].includes(payload.reason)); },
     onCall(call) { recordJobEvent(job.id, { type: "llm_call_accounting", ...call }); if (initialMapMode === "parts") persistCheckpoint(); },

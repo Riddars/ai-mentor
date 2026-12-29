@@ -1,5 +1,5 @@
 import { getDb } from "@/lib/db";
-import { ExecutionBudget, ExecutionBudgetError, type ExecutionBudgetSnapshot } from "@/lib/llm/execution";
+import { ExecutionBudget, ExecutionBudgetError, resumedUnknownTokens, type ExecutionBudgetSnapshot } from "@/lib/llm/execution";
 import { hashText } from "./context-parts";
 import { recordJobEvent } from "./diagnostics";
 import { initialMapPrompt, prContextPrompt, prContextVerifyPrompt, projectAuditPrompt, projectAuditVerifyPrompt } from "./prompts";
@@ -50,11 +50,10 @@ export function patchPipelineJob(jobId: number, patch: Partial<PipelineJobState>
 /** Every attempt has a fresh active deadline, but all attempts share one token allowance. */
 export function durablePipelineBudget(jobId: number, maxTokens: number, timeoutMs: number) {
   const previous = loadPipelineJob(jobId).budget;
-  const interrupted = previous?.calls.filter(c => c.status === "started") ?? [];
   const persist = () => patchPipelineJob(jobId, { budget: budget.snapshot() });
   const budget = new ExecutionBudget({ maxTokens, deadlineAt: Date.now() + timeoutMs,
     spent: previous?.spent, toolCalls: previous?.toolCalls, outputChars: previous?.outputChars,
-    unknownTokens: (previous?.unknownTokens ?? 0) + interrupted.reduce((sum, call) => sum + (call.reservedTokens ?? 0), 0),
+    unknownTokens: resumedUnknownTokens(previous),
     calls: previous?.calls.map(c => c.status === "started" ? { ...c, status: "unknown", completionReason: "interrupted", usageSource: "unknown" } : c),
     beforeCall(call) {
       startRequestedModel(jobId, () => admitPipelineDailyCall(jobId, call.reservedTokens ?? 0));

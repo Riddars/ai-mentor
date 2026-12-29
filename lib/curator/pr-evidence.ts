@@ -67,9 +67,13 @@ export async function collectPrEvidence(owner: EvidenceOwner, locations: Finding
     for (const location of relevant) {
       const range = citedRange(location);
       if (!range) { need = true; continue; }
-      if ([...files.values()].some(f => f.path === path && f.revision === revision(path) && f.from !== undefined &&
-        f.from <= range.from && f.to! >= range.to)) continue;
       const covered = new Set<number>();
+      for (const file of files.values()) {
+        if (file.path !== path || file.revision !== revision(path) || file.from === undefined || file.to === undefined) continue;
+        const end = Math.min(file.to, range.to, file.from + file.text!.split("\n").length - 1);
+        for (let n = Math.max(file.from, range.from); n <= end; n++) covered.add(n);
+      }
+      if (covered.size === range.to - range.from + 1) continue;
       for (const unit of units) {
         const source = unit.source as DiffSource;
         if (!sourcePaths(source, path)) continue;

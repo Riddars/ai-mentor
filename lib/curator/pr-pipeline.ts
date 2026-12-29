@@ -224,13 +224,8 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
     if (last?.role !== "assistant" || last.stopReason !== "stop") return null;
     const answer = decodePrPart(last.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("\n"), allowed, bounds);
     if (!answer) return null;
-    const { available: files, denied, remember } = fileHistory();
-    for (const message of checkpoint.messages) {
-      if (message.role !== "toolResult" || message.toolName !== "read_file") continue;
-      const file = JSON.parse(message.content.filter(c => c.type === "text").map(c => c.type === "text" ? c.text : "").join("")) as ReadWholeFileResult;
-      if (file.status === "ok" && typeof file.text !== "string") throw new Error("Invalid file checkpoint");
-      remember(file);
-    }
+    const { available: files, denied, restore } = fileHistory();
+    restore(checkpoint.messages);
     const node: Node = { id: key, answer, units, files: [...files.values()], denied, capabilityKey: options.capabilityKey,
       refs: merging ? Object.fromEntries(part.units.map(u => [u.source.id, [...new Set(parents.get(u.source.id)!.units.map(v => v.source.id))]])) : undefined };
     store.save("pr-node:" + key, part.requestHash, { content: JSON.stringify({ ...node, units: undefined }),

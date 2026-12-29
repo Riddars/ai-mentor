@@ -63,8 +63,9 @@ function touched(location: FindingLocation, changed: ChangedLines): boolean {
   const lines = changed.get(path);
   const range = location.kind === "file" ? lineRange(location.detail) : null;
   if (!lines || !range) return true;
-  for (let n = range.from; n <= range.to; n++) {
-    if (lines.has(n)) return true;
+  if (range.from === range.to) return lines.has(range.from);
+  for (const n of lines) {
+    if (n >= range.from && n <= range.to) return true;
   }
   return false;
 }

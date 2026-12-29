@@ -176,6 +176,30 @@ try {
   assert.equal(restored.text, final);
   assert.equal(restored.modelCalls, 2);
   assert.equal(budget.toolCalls - callsBefore, 6);
+  ranged.setResponses([
+    fauxAssistantMessage(fauxToolCall("read_file", { from: 1 }), { stopReason: "toolUse" }),
+    read("a.ts", 1, 2), fauxAssistantMessage(fauxText(final)),
+  ]);
+  const corrected = await runPrContextAgent(rangeOptions);
+  assert.ok(corrected.checkpoint.messages.some(m => m.role === "toolResult" && m.isError));
+  const replay = await runPrContextAgent({ ...rangeOptions, checkpoint: corrected.checkpoint });
+  assert.equal(replay.modelCalls, 0);
+  assert.equal(replay.files[0].text, "1\tline 1\n2\tline 2");
+  const invalidRead = () => fauxAssistantMessage(fauxToolCall("read_file", { from: 1 }), { stopReason: "toolUse" });
+  const beforeInvalid = budget.toolCalls;
+  ranged.setResponses([invalidRead(), invalidRead(), context => {
+    assert.deepEqual(getCurrentTools(context.messages), []);
+    return fauxAssistantMessage(fauxText(final));
+  }]);
+  const invalid = await runPrContextAgent(rangeOptions);
+  assert.equal(invalid.text, final);
+  assert.equal(budget.toolCalls, beforeInvalid, "Pi rejected both requests before execution");
+  const chunks = createWholeFileReader({ repository: large, budget, limits: { contextTokens: 16000, outputTokens: 1000 },
+    withResult: file => file, futureReserve: () => 0 });
+  await chunks.read("a.ts", "head", 5998, 6000);
+  assert.equal((await chunks.read("a.ts", "head", 5999, 6001)).status, "already_available");
+  await chunks.read("a.ts", "head", 5996, 5997);
+  assert.equal((await chunks.read("a.ts", "head", 5996, 6000)).status, "already_available");
   assert.equal((await reader.read(".env", "head", 1, 2)).status, "denied");
   assert.equal((await reader.read("a.ts", "head", 1, 501)).reason, "invalid_range");
   const clipped = fauxProvider(), clippedModels = createModels(); clippedModels.setProvider(clipped.provider);

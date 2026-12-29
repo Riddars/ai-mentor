@@ -56,6 +56,13 @@ export interface ExecutionBudgetSnapshot {
   calls: LlmCallRecord[];
 }
 
+/** A call still marked started at restart has no settled usage yet. */
+export function resumedUnknownTokens(snapshot?: ExecutionBudgetSnapshot): number {
+  if (!snapshot) return 0;
+  return snapshot.calls.reduce((sum, call) => call.status === "started" ? sum + (call.reservedTokens ?? 0) : sum,
+    snapshot.unknownTokens ?? 0);
+}
+
 export interface ExecutionBudgetOptions {
   maxTokens: number;
   deadlineAt: number;
