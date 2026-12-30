@@ -59,6 +59,8 @@ try {
     snapshotStage: "merge-base", snapshotDetail: "missing-merge-base",
   });
   const repository = await openReviewRepository(gitDir, base, head);
+  const paths = await repository.headPaths!();
+  assert.ok(paths.has("a.ts") && paths.has("linked.md") && paths.has("submodule") && !paths.has("missing.ts"));
   assert.ok(repository.changes.length > 300);
   assert.ok(repository.changes.some(c => c.status.startsWith("R")));
   assert.equal(repository.mergeBase, base);

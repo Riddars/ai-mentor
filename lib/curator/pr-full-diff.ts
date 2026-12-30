@@ -19,6 +19,7 @@ export interface ReviewSnapshot {
 }
 export interface ReviewRepository extends ReviewSnapshot {
   changes: DiffChange[]; sources: DiffSource[];
+  headPaths?(): Promise<ReadonlySet<string>>;
   readFile(path: string, revision: "head" | "base"): Promise<FullFile | null>;
 }
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -299,6 +300,12 @@ export async function openReviewRepository(directory: string, base: string, head
   });
   const sources = changes.map(change => patches.get(change) ?? makeDiffSource(change, revision, undefined, notebooks.get(change)));
   return { base, head, mergeBase, changes, sources,
+    async headPaths() {
+      const bytes = await git(["ls-tree", "-r", "-t", "-z", "--name-only", head]);
+      const paths = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      if (paths && !paths.endsWith("\0")) throw new Error("incomplete_snapshot: truncated Git tree");
+      return new Set(paths.split("\0").filter(Boolean));
+    },
     async readFile(path, revision) {
       if (!path || path.startsWith("/") || path.includes("\\") || path.includes("\0") || path.split("/").some(p => p === ".." || p === "." || !p)) return null;
       if (reviewFileExclusion(path, changes)) return null;

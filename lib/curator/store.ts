@@ -36,6 +36,8 @@ export interface PriorFinding {
   id: number;
   /** Pull request the finding was raised in. */
   prNumber: number;
+  ownBranch?: number;
+  pathChanges?: PriorPathChange[];
   area: FindingArea | null;
   severity: Severity | null;
   title: string;
@@ -59,9 +61,14 @@ export interface StudentResponse {
   createdAt: string;
 }
 
+/** A null destination means the pinned Git tree confirms absence. */
+export interface PriorPathChange { from: string; to: string | null }
+
 /** Одна находка из ответа модели после сверки с прошлым состоянием. */
 export interface ReconciledFinding {
   priorId: number | null;
+  /** Set only by the server from the pinned Git tree. */
+  pathChanges?: PriorPathChange[];
   status: FindingStatus;
   area?: FindingArea | null;
   severity?: Severity | null;
@@ -76,6 +83,7 @@ export interface ReconciledFinding {
 }
 
 export interface ReconcileResult {
+  skippedPriorIds?: number[];
   summary: string;
   findings: ReconciledFinding[];
   /** New full text of the notes about the project (an overview); null — leave them as they are. */
@@ -1116,7 +1124,7 @@ export function loadOpenFindings(prId: number): PriorFinding[] {
   const rows = getDb()
     .prepare(
       `SELECT f.id, pr.number AS prNumber, f.area, f.severity, f.title, f.locations, f.verify,
-              f.status
+              f.status, (f.pull_request_id = @prId AND f.scope = 'branch') AS ownBranch
        FROM findings f
        JOIN pull_requests pr ON pr.id = f.pull_request_id
        WHERE pr.project_id = (SELECT project_id FROM pull_requests WHERE id = @prId)
@@ -1503,7 +1511,7 @@ export function applyReconciliation(
      WHERE id = @id`,
   );
   const getPrior = db.prepare(
-    `SELECT f.status, f.title, f.locations FROM findings f WHERE f.id = @id AND ${RECONCILABLE}`,
+    `SELECT f.status, f.title, f.locations, f.scope FROM findings f WHERE f.id = @id AND ${RECONCILABLE}`,
   );
   const getDismissed = db.prepare(
     `SELECT f.title,
@@ -1541,7 +1549,7 @@ export function applyReconciliation(
       const prior =
         f.priorId != null && options.allowedPriorIds.has(f.priorId)
           ? (getPrior.get({ id: f.priorId, prId }) as
-              | { status: FindingStatus; title: string; locations: string | null }
+              | { status: FindingStatus; title: string; locations: string | null; scope: FindingScope }
               | undefined)
           : undefined;
 
@@ -1581,7 +1589,10 @@ export function applyReconciliation(
 
       const findingId = f.priorId as number;
       const priorLocations = parseJson<FindingLocation[]>(prior.locations) ?? [];
-      if (f.status === "closed" && !options.wholeRepository && !fixVisible(priorLocations, changedFiles)) {
+      // A file added and then removed within this branch disappears from the net diff.
+      const removedFromBranch = prior.scope === "branch" && priorLocations.length > 0 &&
+        priorLocations.every(l => l.kind === "file" && f.pathChanges?.some(c => c.from === l.target && c.to === null));
+      if (f.status === "closed" && !options.wholeRepository && !removedFromBranch && !fixVisible(priorLocations, changedFiles)) {
         kept.push({
           findingId,
           title: prior.title,
@@ -1631,11 +1642,16 @@ export type CloseOutcome = "merged-default" | "merged-other" | "closed";
 
 export function pendingPrFixes(prId: number): Array<PriorFinding & { headSha: string }> {
   const rows = getDb().prepare(
-    `SELECT f.id, f.title, f.locations, a.head_sha AS headSha FROM findings f
+    `SELECT f.id, f.title, f.locations, a.head_sha AS headSha,
+       (SELECT json_extract(item.value, '$.pathChanges')
+          FROM json_each(CASE WHEN a.mode='context' AND json_valid(a.raw_response) THEN a.raw_response END, '$.findings') item
+         WHERE item.type='object' AND json_extract(item.value, '$.priorId')=f.id LIMIT 1) AS missing
+     FROM findings f
      JOIN analyses a ON a.id = f.last_analysis_id
      WHERE f.resolved_by_pr_id = @prId AND f.status = 'pending' AND a.outcome = 'ok'`,
-  ).all({ prId }) as Array<{ id: number; title: string; locations: string | null; headSha: string }>;
-  return rows.map((r) => ({ ...r, locations: parseJson<FindingLocation[]>(r.locations) ?? [],
+  ).all({ prId }) as Array<{ id: number; title: string; locations: string | null; headSha: string; missing: string | null }>;
+  return rows.map(({ missing, ...r }) => ({ ...r, locations: parseJson<FindingLocation[]>(r.locations) ?? [],
+    pathChanges: parseJson<PriorPathChange[]>(missing) ?? undefined,
     status: "pending", prNumber: 0, area: null, severity: null, verify: null }));
 }
 

@@ -27,3 +27,5 @@ export interface FindingLocation {
   target: string;
   detail?: string | null;
 }
+
+export const MISSING_FILES_REASON = "Исходные файлы отсутствуют в проверенной версии";

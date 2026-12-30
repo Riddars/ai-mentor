@@ -136,7 +136,7 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
   const limits: ContextLimits = { contextTokens: options.primary.contextTokens, outputTokens, safetyRatio: 0.15 };
   const emit = (event: Record<string, unknown>) => options.onEvent?.(event);
   const revision = JSON.stringify([repository.base, repository.mergeBase, repository.head]);
-  const finalKey = hashText(JSON.stringify(["pr-final-v3.4", revision, repository.sources.map(s => [s.id, s.viewHash]), options.context,
+  const finalKey = hashText(JSON.stringify(["pr-final-v3.5", revision, repository.sources.map(s => [s.id, s.viewHash]), options.context,
     options.primary.provider, options.primary.model.id, options.primary.contextTokens, options.fallback?.provider,
     options.fallback?.model.id, options.fallback?.contextTokens, outputTokens, options.prior, options.dismissed,
     prContextPrompt(false), prContextPrompt(true), prContextVerifyPrompt()]));
@@ -173,7 +173,9 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
   let parts = await packContext(repository.sources, template(false));
   const replacements = contextReplacements(store, limits, template);
   parts = await replacements.restoreAll(parts, false);
-  if (!parts.length) return { quality: "complete", result: { summary: "Изменений между закреплёнными версиями нет.", findings: [], notes: null }, changed: new Map(), files: [], diagnostics: { quality: "complete", parts: 0 } };
+  const effective = { ...options, store, ask };
+  const { groups: priorGroups, automatic, skipped } = await buildPriorGroups(effective, limits);
+  if (!parts.length) return { quality: "complete", result: { summary: "Изменений между закреплёнными версиями нет.", findings: automatic, notes: null }, changed: new Map(), files: [], diagnostics: { quality: "complete", parts: 0 } };
   const nodeKey = (id: string) => hashText(JSON.stringify([id, options.primary.provider, options.primary.model.id, options.fallback?.provider, options.fallback?.model.id]));
   const checkedKey = (node: Node) => hashText(JSON.stringify([revision, node.answer, node.units.map(u => u.id), node.files,
     node.fullEvidence ?? false, prContextVerifyPrompt(), "verification-v3.4"]));
@@ -234,15 +236,14 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
   };
   emit({ type: "pr_plan", revision, parts: parts.map(p => ({ id: p.id, sources: p.units.map(u => ({ source: u.source.id, from: u.from, to: u.to })) })), estimated: true });
   const allNodes: Node[] = [];
-  const findings: ReconciledFinding[] = [];
+  const findings: ReconciledFinding[] = [...automatic];
   const decisions = new Map<string, { finding: ReconciledFinding; status: "confirmed" | "refuted" | "unresolved"; owners: Node[] }>();
   const issues: Array<{ reason: string; retryable: boolean; detail: string }> = [];
   const verificationHistory: Array<{ ids: string[]; unresolved: string[]; issues: typeof issues }> = [];
   const unresolved: string[] = [];
   let level = 0;
   let previousNodes = new Map<string, Node>();
-  const effective = { ...options, store, ask };
-  const priorGroups = await buildPriorGroups(effective, limits);
+
   const estimateRemainingPlan = async (work: typeof parts, merging: boolean): Promise<number> => {
     let parents = new Map([...previousNodes].map(([id, node]) => [id, { node, known: true }]));
     let cost = (await checkPriorGroups(priorGroups, effective, limits, true)).cost, current = work, isMerge = merging;
@@ -379,14 +380,17 @@ export async function runPrPipeline(options: PrPipelineOptions): Promise<PrPipel
   // concrete failure to obtain or verify evidence limits the review.
   const quality = issues.length ? "limited" : "complete";
   const changed: ChangedLines = new Map(repository.sources.map(s => [s.path, s.path.toLowerCase().endsWith(".ipynb") || s.omittedReason || !s.hunks.length ? null : new Set(s.lines.flatMap(l => l.operation === "+" && l.newLine !== null ? [l.newLine] : []))]));
+  for (const change of repository.changes) if (change.status.startsWith("R")) changed.set(change.oldPath, null);
   const summaries = allNodes.filter(n => n.units.length && n.answer.summary).slice(-10).map(n => n.answer.summary);
+  skipped.push(...priorCheck.skipped);
+  if (skipped.length) summaries.push(`Из-за ошибки чтения файлов пропущены замечания № ${skipped.join(", ")}. Их статус сохранён.`);
   const completed: PrPipelineResult = { quality, result: { summary: summaries.join("\n"), findings: quality === "limited" ? findings.filter(f => f.priorId === null) : findings,
-    notes: null, refreshOverview: allNodes.map(n => n.answer.refreshOverview).find(Boolean) ?? null },
-    changed, files: repository.changes.map(c => c.newPath), diagnostics: { quality, parts: allNodes.length, integrationLevels: level,
+    skippedPriorIds: skipped, notes: null, refreshOverview: allNodes.map(n => n.answer.refreshOverview).find(Boolean) ?? null },
+    changed, files: repository.changes.map(c => c.newPath), diagnostics: { quality, skippedPriorIds: skipped, parts: allNodes.length, integrationLevels: level,
       unresolved: [...new Set(unresolved)], verified: [...decisions].filter(([, d]) => d.status === "confirmed").map(([id]) => id),
       rejected: [...decisions].filter(([, d]) => d.status === "refuted").map(([id]) => id), issues, revisions: { base: repository.base, mergeBase: repository.mergeBase, head: repository.head },
       exclusions: repository.sources.filter(s => s.omittedReason).map(s => ({ path: s.path, reason: s.omittedReason })), budget: budget.snapshot() } };
-  if (quality === "complete") store.save("pr-final", finalKey, { content: JSON.stringify({ ...completed,
+  if (quality === "complete" && !skipped.length) store.save("pr-final", finalKey, { content: JSON.stringify({ ...completed,
     changed: [...changed].map(([path, lines]) => [path, lines === null ? null : [...lines]]) }),
     provider: "internal", model: "pr-final", usage: { input: 0, output: 0 } });
   return completed;

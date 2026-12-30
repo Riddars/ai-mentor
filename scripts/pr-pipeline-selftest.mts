@@ -90,6 +90,20 @@ assert.ok(withCaveats.result.findings.some(f => f.priorId === 7 && f.status === 
   "model caveats do not suppress a corroborated prior verdict");
 assert.ok((withCaveats.diagnostics.unresolved as string[]).includes("source question remains open"));
 assert.equal(pending.status, "pending");
+const retryStore = memoryPipelineStore();
+let offline = true;
+const retryRepo: ReviewRepository = { ...repository, headPaths: async () => new Set(["a.ts", "extra.ts"]),
+  readFile: async (path, revision) => offline && path === "extra.ts" ? null : repository.readFile(path, revision) };
+const retryPrior = { ...pending, locations: [...pending.locations, { kind: "file" as const, target: "extra.ts" }] };
+const retry = () => runPrPipeline({ ...options, repository: retryRepo, store: retryStore, prior: [retryPrior],
+  budget: new ExecutionBudget({ maxTokens: 950000, deadlineAt: Date.now() + 60000 }),
+  ask: async (messages, opts) => messages[0].content.includes("Проверь прежние замечания")
+    ? { provider: "fixture", model: "fixture", usage: { input: 1, output: 1 },
+        content: JSON.stringify({ verdicts: [{ id: 7, status: "open", reason: "still present" }] }) }
+    : ask(messages, opts) });
+assert.deepEqual((await retry()).result.skippedPriorIds, [7]);
+offline = false;
+assert.ok((await retry()).result.findings.some(f => f.priorId === 7 && f.status === "open"));
 forceUnresolved = false;
 conflicting = true;
 let conflictChecks = 0;

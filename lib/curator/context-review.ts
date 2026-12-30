@@ -75,6 +75,10 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
     }, budget);
     if (!result || !input) throw new Error("Missing PR pipeline result");
     const completed = result, captured = input;
+    const proposedFixes = () => loadOpenFindings(prId).flatMap(f => {
+      const decision = completed.result.findings.find(c => c.priorId === f.id && c.status === "closed");
+      return decision ? [{ ...f, pathChanges: decision.pathChanges }] : [];
+    });
     if (params.requestKind) return await withPrLock(params, async () => {
       const live = await githubRequest<ClosedPullRequest>(`/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`, {
         token: await getInstallationToken(params.installationId),
@@ -86,8 +90,7 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
       const pinned = loadPipelineJob(jobId).revisions;
       const stillOpen = live.state === "open" && !newerCommit && (live.base.sha === pinned?.base ||
         (await captureReviewSnapshot(params, live)).mergeBase === pinned?.mergeBase);
-      const fixes = fixesFinal ? await confirmMergedFixes(params, loadOpenFindings(prId).filter(f =>
-        completed.result.findings.some(c => c.priorId === f.id && c.status === "closed")), params.headSha, live) : undefined;
+      const fixes = fixesFinal ? await confirmMergedFixes(params, proposedFixes(), params.headSha, live) : undefined;
       return saveReviewResult(() => {
         const outcome = completed.quality === "complete" ? "ok" : "partial";
         const analysisId = record(outcome)!;
@@ -107,8 +110,7 @@ export async function runContextReview(params: ReviewParams, prId: number, jobId
     });
     const capturedPr = getPullRequest(prId);
     const fixesFinal = context.fixesFinal?.() ?? false;
-    const finalFixIds = fixesFinal ? await confirmMergedFixes(params, loadOpenFindings(prId).filter(f =>
-      completed.result.findings.some(c => c.priorId === f.id && c.status === "closed")), params.headSha) : undefined;
+    const finalFixIds = fixesFinal ? await confirmMergedFixes(params, proposedFixes(), params.headSha) : undefined;
     // The final network validation follows merge-fix lookups too; no await remains before apply.
     const current = await githubRequest<{ head: { sha: string }; base: { sha: string }; state?: string; merged?: boolean }>(
       `/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}`, { token: await getInstallationToken(params.installationId) });

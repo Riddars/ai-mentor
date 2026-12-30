@@ -1,4 +1,5 @@
 import { publicText } from "@/lib/github/public-text";
+import { MISSING_FILES_REASON } from "./finding";
 import { projectFindingsIssueNumber } from "@/lib/curator/project-findings-issue";
 export { publicText } from "@/lib/github/public-text";
 import { withPrLock } from "@/lib/curator/pr-lock";
@@ -228,6 +229,9 @@ export function renderComment(
   );
 
   const parts: string[] = [COMMENT_MARKER, ""];
+  if (result.skippedPriorIds?.length) {
+    parts.push(`Из-за ошибки чтения файлов пропущены замечания № ${result.skippedPriorIds.join(", ")}. Их статус сохранён.`, "");
+  }
   if (open.length === 0) {
     parts.push("Подтверждённых замечаний по этим изменениям нет.", "");
   } else {
@@ -292,6 +296,9 @@ export function renderReplyComment(changes: StatusChange[], kept: KeptFinding[])
 }
 
 function resolvedLine(c: StatusChange): string {
+  if (c.reason === MISSING_FILES_REASON) {
+    return `- ${publicText(c.title)} — ${c.newStatus === "pending" ? "закроется после проверки при слиянии" : "закрыто"} (${c.reason})`;
+  }
   return `- ${publicText(c.title)} — ${RESOLVED_LABEL[c.newStatus]}${c.reason ? ` (${publicText(c.reason)})` : ""}`;
 }
 
@@ -1035,6 +1042,15 @@ export async function confirmMergedFixes(
   } catch {
     return confirmed;
   }
+  // A failed /contents request cannot prove absence. Load at most one complete tree per revision.
+  const trees = new Map<string, Promise<Set<string> | null>>();
+  const absent = async (path: string, ref: string) => {
+    if (!trees.has(ref)) trees.set(ref, githubRequest<{ truncated: boolean; tree: { path: string }[] }>(
+      `/repos/${params.owner}/${params.repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`, { token },
+    ).then(t => t.truncated === false && Array.isArray(t.tree) && t.tree.every(e => typeof e.path === "string")
+      ? new Set(t.tree.map(e => e.path)) : null).catch(() => null));
+    return (await trees.get(ref))?.has(path) === false;
+  };
   const cache = new Map<string, Promise<string | null>>();
   const blob = (path: string, ref: string) => {
     const key = `${ref}:${path}`;
@@ -1048,10 +1064,13 @@ export async function confirmMergedFixes(
     if (finding.locations.length === 0 || finding.locations.some((l) => l.kind !== "file")) continue;
     let same = true;
     for (const path of new Set(finding.locations.map((l) => l.target))) {
-    const [before, after, current] = await Promise.all([
-      blob(path, params.mergedCommitSha === pr.merge_commit_sha ? pr.merge_commit_sha : headSha),
-      blob(path, pr.merge_commit_sha), blob(path, observedMain),
-      ]);
+      const refs = [params.mergedCommitSha === pr.merge_commit_sha ? pr.merge_commit_sha : headSha, pr.merge_commit_sha, observedMain];
+      const change = finding.pathChanges?.find(c => c.from === path);
+      if (change) {
+        if (!(await Promise.all(refs.map(ref => absent(path, ref)))).every(Boolean)) { same = false; break; }
+        if (change.to === null) continue;
+      }
+      const [before, after, current] = await Promise.all(refs.map(ref => blob(change?.to ?? path, ref)));
       if (!before || before !== after || before !== current) { same = false; break; }
     }
     if (same) confirmed.add(finding.id);

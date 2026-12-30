@@ -19,7 +19,7 @@ const { getDb } = await import("@/lib/db");
 const store = await import("@/lib/curator/store");
 const { runContextReview } = await import("@/lib/curator/context-review");
 const { runJob } = await import("@/lib/curator/worker");
-const { executeCommitJob } = await import("@/lib/curator/review");
+const { executeCommitJob, confirmMergedFixes } = await import("@/lib/curator/review");
 const { durablePipelineBudget, loadPipelineJob, patchPipelineJob, wakeChangedPipelineJobs, pipelineDailyLiability } = await import("@/lib/curator/pipeline-job");
 const project = store.createProjectManual("org", "repo"), head = "b".repeat(40), base = "a".repeat(40);
 const change: DiffChange = { oldMode: "100644", newMode: "100644", oldBlob: "c".repeat(40), newBlob: "d".repeat(40), oldPath: "code.ts", newPath: "code.ts", status: "M" };
@@ -38,8 +38,15 @@ faux.setResponses(Array.from({ length: 30 }, () => context => {
     findings: candidate || limited ? [{ prior_id: null, status: "open", area: "code", severity: "important", title: "Fixture error", description: "wrong value", evidence: "return 2", impact: "wrong output", recommendation: "restore", verify: "return 1", root_cause: "changed value", source_ids: [repository.sources[0].id], locations: [{ kind: "file", target: "code.ts", detail: limited ? "0" : "1" }] }] : [] })));
 }));
 const targets = { primary: { provider: "fixture", model: faux.getModel(), stream: models.streamSimple.bind(models), contextTokens: 128000 }, fallback: undefined, useModelOutputLimit: false, maxTokens: 950000, timeoutMs: 60000 };
+let treeState = "absent";
 globalThis.fetch = async (input, init) => {
   const path = new URL(String(input)).pathname;
+  if (path.endsWith("/branches/main")) return Response.json({ commit: { sha: "f".repeat(40) } });
+  if (path.includes("/git/trees/")) {
+    if (treeState === "offline") throw Error("offline");
+    const returned = treeState === "returned" && path.endsWith("f".repeat(40));
+    return Response.json({ tree: returned ? [{ path: "removed.ts" }] : [], truncated: treeState === "truncated" });
+  }
   if (path.endsWith("/chat/completions") && httpRejection) return Response.json({ error: { code: httpRejection === 400 ? "context_length_exceeded" : "rate_limit", message: "fixture rejection" } }, { status: httpRejection });
   if (path.endsWith("/access_tokens")) return Response.json({ token: "fixture", expires_at: "2099-01-01T00:00:00Z" });
   if (/\/pulls\/\d+$/.test(path)) return Response.json({ head: { sha: head }, base: { sha: liveBase }, body: "fixture", changed_files: 1, merged: liveMerged, state: liveMerged ? "closed" : "open" });
@@ -236,5 +243,29 @@ try {
   getDb().prepare("DELETE FROM review_jobs WHERE id=?").run(boundary.jobId);
   assert.equal(getDb().prepare("SELECT COUNT(*) AS n FROM context_pipeline_parts WHERE job_id=?").get(boundary.jobId)?.n, 0);
   patchPipelineJob(moved.jobId, { delivery: "delivered" });
+
+  liveMerged = false;
+  liveBase = base;
+  const removed = job(81);
+  const old = store.recordAnalysis({ prId: removed.prId, headSha: base, trigger: "commit", outcome: "ok", mode: "context" });
+  store.applyReconciliation(removed.prId, old, { summary: "", findings: ["removed.ts", "offline.ts"].map(target =>
+    ({ priorId: null, status: "open", title: target, locations: [{ kind: "file", target }] })) },
+    { changed: new Map([["removed.ts", null], ["offline.ts", null]]), allowedPriorIds: new Set(), allowNew: true });
+  const selected = { ...repository, headPaths: async () => new Set(["code.ts", "offline.ts"]),
+    changes: [...repository.changes, { ...change, oldPath: "offline.ts", newPath: "offline.ts" }] };
+  await runJob(queued(removed.jobId), worker(removed, 950000, selected));
+  const pending = store.pendingPrFixes(removed.prId);
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].pathChanges, [{ from: "removed.ts", to: null }]);
+  assert.equal(store.loadOpenFindings(removed.prId).find(f => f.title === "offline.ts")?.status, "open");
+  assert.match(comments.get("/repos/org/repo/issues/81/comments") ?? "", /пропущены замечания/);
+  const live = { number: 81, state: "closed", merged: true, head: { ref: "work", sha: head },
+    base: { ref: "main", repo: { default_branch: "main" } }, merge_commit_sha: "e".repeat(40) };
+  for (treeState of ["returned", "truncated", "offline", "absent"]) {
+    const ids = await confirmMergedFixes(removed.params, pending, head, live);
+    assert.equal(ids.has(pending[0].id), treeState === "absent", treeState);
+  }
+  store.recordPullRequestClosed(removed.prId, "closed");
+  assert.equal(store.loadOpenFindings(removed.prId).find(f => f.title === "removed.ts")?.status, "open");
   console.log("ok context queue: durable starts/spend, unknown once, blocked wake, atomic reconciliation/accounting, delivery-only retries, terminal partial, base revision replan and cache cleanup");
 } finally { getDb().close(); await rm(directory, { recursive: true, force: true }); }

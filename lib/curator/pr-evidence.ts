@@ -95,5 +95,9 @@ export async function collectPrEvidence(owner: EvidenceOwner, locations: Finding
   if (!units.length && !files.size) issues.push({ reason: "evidence_missing", retryable: false, detail: "No trusted source evidence" });
   const measurement = measureContext(messages(), limits);
   if (!measurement.fits && !issues.some(i => i.reason === "context_limit")) issues.push({ reason: "context_limit", retryable: false, detail: "Complete files exceed evidence context" });
-  return { messages: messages(), units, files: [...files.values()], issues, measurement };
+  const unreadable = reader.denied.filter(d => d.reason === "file_unavailable_or_exceeds_safe_loading_limit" ||
+    d.reason === "file_not_found_or_not_regular");
+  const readFailureOnly = unreadable.length > 0 && unreadable.length === reader.denied.length &&
+    issues.every(i => i.reason === "evidence_missing");
+  return { messages: messages(), units, files: [...files.values()], issues, measurement, readFailureOnly };
 }
